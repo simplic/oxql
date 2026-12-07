@@ -14,7 +14,7 @@ namespace OxQL.IntegrationTests.Suites.Engine;
 
 /// <summary>
 /// The buckets of a <c>dateTrunc</c> group key against the range a client sends for a group's rows,
-/// on rows laid around every change of the clock of 2025 and 2026, around both new years and
+/// on rows laid around every change of the clock of two years (2025 and 2026 unless a test names others), around their new years and
 /// one a day in between, in a database of the test's own. The database computes the key; the range is
 /// the client's (<see cref="CalendarRange"/>). What holds:
 /// <list type="bullet">
@@ -40,14 +40,14 @@ public class BucketRangeServerTests
 
     /// <summary>
     /// The instants of the rows: every 20 minutes of the three days around each change of the zone's
-    /// clock in 2025 and 2026, every 7 hours and 13 minutes of the weeks around each new year, and,
+    /// clock in <paramref name="year"/> and the year after it, every 7 hours and 13 minutes of the weeks around each new year, and,
     /// when <paramref name="daily"/>, one a day in between.
     /// </summary>
-    private static List<DateTime> Instants(TimeZoneInfo zone, bool daily)
+    private static List<DateTime> Instants(TimeZoneInfo zone, bool daily, int year)
     {
         var instants = new SortedSet<DateTime>();
-        var from = new DateTime(2024, 12, 20, 0, 0, 0, DateTimeKind.Utc);
-        var until = new DateTime(2027, 1, 12, 0, 0, 0, DateTimeKind.Utc);
+        var from = new DateTime(year - 1, 12, 20, 0, 0, 0, DateTimeKind.Utc);
+        var until = new DateTime(year + 2, 1, 12, 0, 0, 0, DateTimeKind.Utc);
 
         for (var day = from; day < until; day = day.AddDays(1))
         {
@@ -100,10 +100,10 @@ public class BucketRangeServerTests
 
     private static OxQLOptions Options() => Direct.Options(options => options.Limits.MaxPageSize = 5000);
 
-    private static async Task<Rows> SeedAsync(string zone, bool daily)
+    private static async Task<Rows> SeedAsync(string zone, bool daily, int year = 2025)
     {
         var owned = await MongoFixture.CreateDatabaseAsync("bucket_range");
-        var instants = Instants(ZoneOf(zone), daily);
+        var instants = Instants(ZoneOf(zone), daily, year);
 
         await owned.Database.GetCollection<BsonDocument>(Collection).InsertManyAsync(instants.Select(instant => new BsonDocument
         {
@@ -173,19 +173,20 @@ public class BucketRangeServerTests
     {
         const string Havana = "America/Havana";
 
-        await using var rows = await SeedAsync(Havana, daily: true);
+        await using var rows = await SeedAsync(Havana, daily: true, year: 2020);
 
-        // Cuba's clock goes from 01:00 back to 00:00 on the first Sunday of November: 2026-11-01 has two midnights.
-        var first = CalendarRange.StartOfDay(new DateOnly(2026, 11, 1), Havana);
-        var next = CalendarRange.StartOfDay(new DateOnly(2026, 11, 2), Havana);
+        // Cuba's clock goes from 01:00 back to 00:00 on 2020-11-01, which has two midnights.
+        // A past year: what a country plans for a coming one can change, as Cuba's change of 2026-11-01 did (tzdata 2026f).
+        var first = CalendarRange.StartOfDay(new DateOnly(2020, 11, 1), Havana);
+        var next = CalendarRange.StartOfDay(new DateOnly(2020, 11, 2), Havana);
 
-        first.Should().Be(new DateTime(2026, 11, 1, 4, 0, 0, DateTimeKind.Utc));
+        first.Should().Be(new DateTime(2020, 11, 1, 4, 0, 0, DateTimeKind.Utc));
         (next - first).TotalHours.Should().Be(25);
 
         foreach (var unit in new[] { "day", "month" })
         {
             var groups = await rows.GroupsAsync(unit, Havana);
-            var group = groups.Single(candidate => CalendarRange.DayOf(candidate.Key, Havana) == new DateOnly(2026, 11, 1));
+            var group = groups.Single(candidate => CalendarRange.DayOf(candidate.Key, Havana) == new DateOnly(2020, 11, 1));
             var end = CalendarRange.Of(group.Key, unit, Havana).End;
 
             group.Key.Should().Be(first.AddHours(1), $"{unit}: the key the database gives the bucket is the second midnight");

@@ -15,6 +15,12 @@ public sealed record RequestContext
     /// <summary>The organisation's addon definitions, read per entity the pipeline enters.</summary>
     public IAddonDefinitionSource AddonSource { get; init; } = EmptyAddonDefinitionSource.Instance;
 
+    /// <summary>
+    /// What the caller may read beside the organisation scope (<see cref="Engine.IEntityAccessPolicy"/>);
+    /// null restricts nothing.
+    /// </summary>
+    public Engine.IEntityAccessPolicy? Access { get; init; }
+
     /// <summary>The engine options in force.</summary>
     public required OxQLOptions Options { get; init; }
 

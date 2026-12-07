@@ -215,6 +215,15 @@ public sealed record Refusal
         Errors = [new QueryValidationError { Code = Binding.Codes.AccessDenied, Message = message }],
     };
 
+    /// <summary>An entity the host's access policy lets the caller read nothing of: 403.</summary>
+    public static Refusal ReadDenied(string entityId) => new()
+    {
+        Type = "access_denied",
+        Title = "The caller may not read this entity.",
+        Status = 403,
+        Errors = [new QueryValidationError { Code = Binding.Codes.AccessDenied, Message = $"The caller may not read '{entityId}'." }],
+    };
+
     /// <summary>A well-formed request this host cannot execute: 422.</summary>
     public static Refusal NotExecutable(string code, string message, int? stage = null, IReadOnlyList<QueryValidationError>? inner = null) => new()
     {

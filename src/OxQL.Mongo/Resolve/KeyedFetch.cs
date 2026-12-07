@@ -470,7 +470,7 @@ internal sealed class KeyedFetch
 
         foreach (var slot in slots)
         {
-            if (cache.TryGetKeys(CacheKeyOf(slot, organisation, pageSize), out var cached))
+            if (cache.TryGetKeys(CacheKeyOf(slot, organisation, context.UserId, pageSize), out var cached))
                 Fill(slot, cached);
             else
                 pending.Add(slot);
@@ -600,7 +600,7 @@ internal sealed class KeyedFetch
                 return TooLarge(slot, cap, StageIndexOf(compiled.Bound, slot));
 
             Fill(slot, plan.Ids);
-            cache.SetKeys(CacheKeyOf(slot, organisation, pageSize), plan.Ids);
+            cache.SetKeys(CacheKeyOf(slot, organisation, context.UserId, pageSize), plan.Ids);
         }
 
         return null;
@@ -745,11 +745,11 @@ internal sealed class KeyedFetch
     }
 
     /// <summary>
-    /// The cache key of a slot: the organisation and the first-page query the owner is sent, which
+    /// The cache key of a slot: the organisation, the user and the first-page query the owner is sent, which
     /// between them determine every wire value the owner answers with.
     /// </summary>
-    private static string CacheKeyOf(SemiJoinSlot slot, Guid organisation, int pageSize) =>
-        OwnerFetchCache.KeyOf(organisation, OwnerQueryBuilder.ByCondition(slot, pageSize, offset: 0, count: true));
+    private static string CacheKeyOf(SemiJoinSlot slot, Guid organisation, string? user, int pageSize) =>
+        OwnerFetchCache.KeyOf(organisation, user, OwnerQueryBuilder.ByCondition(slot, pageSize, offset: 0, count: true));
 
     /// <summary>Fills a slot with the owner's wire values, encoded as this slot's reference member is stored.</summary>
     private static void Fill(SemiJoinSlot slot, IReadOnlyList<string> values)
@@ -874,7 +874,7 @@ internal sealed class KeyedFetch
         // is sent them, so they are read before the keys are cut into queries, and only of the owners
         // this page has keys for: a page without rows, a page the cache answers and a typed reference
         // whose variant no row has read no owner's facts and call no owner.
-        var stages = compiled.KeyedResolves.Select(stage => Plan(compiled.Bound, stage, Continuation.Of(compiled.Bound, stage), rows, organisation, strict, budget, diagnostics)).ToList();
+        var stages = compiled.KeyedResolves.Select(stage => Plan(compiled.Bound, stage, Continuation.Of(compiled.Bound, stage), rows, organisation, context.UserId, strict, budget, diagnostics)).ToList();
         var targets = stages.SelectMany(stage => stage.Targets).ToList();
 
         await ReadOwnersAsync(targets.Where(target => target.Service != SelfService && target.Asked.Count > 0).Select(target => target.Service), remaining, cancellationToken).ConfigureAwait(false);
@@ -1533,7 +1533,7 @@ internal sealed class KeyedFetch
         foreach (var target in cases.SelectMany(selected => selected.Targets))
             if (!plans.Any(other => other.Entity == target.Declared.Entity && other.Target.Declared.Field == target.Declared.Field && other.Target.Declared.Item == target.Declared.Item))
             {
-                var plan = new TargetPlan(stage, target, continued, bound.Organisation, strict, union, bound.FinalShape);
+                var plan = new TargetPlan(stage, target, continued, bound.Organisation, user: null, strict, union, bound.FinalShape);
 
                 if (drops is not null)
                     plan.Learn(drops);
@@ -1576,6 +1576,7 @@ internal sealed class KeyedFetch
     private sealed class TargetPlan
     {
         private readonly Guid organisation;
+        private readonly string? user;
         private readonly bool strict;
         private string? planHash;
         private readonly HashSet<string> readBack = new(StringComparer.Ordinal);
@@ -1590,12 +1591,13 @@ internal sealed class KeyedFetch
         /// shows under the stage's aliases and under those its continued stages add, which is what the
         /// owner is asked for and what its answer is cut to.
         /// </summary>
-        public TargetPlan(BoundStage.Resolve stage, BoundResolveTarget target, IReadOnlyList<ContinuedStage> continued, Guid organisation, bool strict,
+        public TargetPlan(BoundStage.Resolve stage, BoundResolveTarget target, IReadOnlyList<ContinuedStage> continued, Guid organisation, string? user, bool strict,
             bool union = false, Shape? final = null)
         {
             Stage = stage;
             Target = target;
             this.organisation = organisation;
+            this.user = user;
             this.strict = strict;
             this.final = final;
             // An alias the projection names paths under shows those paths and nothing else; kept whole it
@@ -1703,7 +1705,7 @@ internal sealed class KeyedFetch
 
         public int CacheHits { get; private set; }
 
-        public string CacheKey(string key) => OwnerFetchCache.KeyOf(Entity, Target.Declared.Item, Target.Declared.Field, organisation, key, PlanHash);
+        public string CacheKey(string key) => OwnerFetchCache.KeyOf(Entity, Target.Declared.Item, Target.Declared.Field, organisation, user, key, PlanHash);
 
         /// <summary>
         /// The owner query of some keys: the key match, the target's filter, the continued stages, the
@@ -2432,7 +2434,7 @@ internal sealed class KeyedFetch
     /// and beyond what the request's key budget leaves (<c>RESOLVE_PARTIAL</c>). Nothing here needs an
     /// owner's facts: the keys are cut into the queries an owner answers in one page each afterwards.
     /// </summary>
-    private StagePlan Plan(BoundPipeline bound, BoundStage.Resolve stage, IReadOnlyList<ContinuedStage> continued, IReadOnlyList<BsonDocument> rows, Guid organisation, bool strict, KeyBudget budget, List<Diagnostic> diagnostics)
+    private StagePlan Plan(BoundPipeline bound, BoundStage.Resolve stage, IReadOnlyList<ContinuedStage> continued, IReadOnlyList<BsonDocument> rows, Guid organisation, string? user, bool strict, KeyBudget budget, List<Diagnostic> diagnostics)
     {
         var plan = new StagePlan(stage, StageIndexOf(bound, stage), continued);
         var cases = CasesOf(stage);
@@ -2445,7 +2447,7 @@ internal sealed class KeyedFetch
 
                 if (shared is null)
                 {
-                    plan.Targets.Add(shared = new TargetPlan(stage, target, continued, organisation, strict, union, bound.FinalShape));
+                    plan.Targets.Add(shared = new TargetPlan(stage, target, continued, organisation, user, strict, union, bound.FinalShape));
 
                     // What an owner said this union target lacks, an earlier request learned: not
                     // asked again, and reported whether or not this page reaches the owner.
@@ -3011,7 +3013,7 @@ internal sealed class KeyedFetch
 
         for (var index = 0; index < queries.Count; index++)
         {
-            var key = service + "|" + OwnerFetchCache.KeyOf(organisation, queries[index]);
+            var key = service + "|" + OwnerFetchCache.KeyOf(organisation, context.UserId, queries[index]);
             var mine = new Flight();
             var flight = flights.Join(key, mine);
 

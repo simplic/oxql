@@ -509,17 +509,17 @@ public class KeyedFetchTests
         var row = new JsonObject { ["number"] = "c1" };
         var answer = new OwnerAnswer([row]);
 
-        cache.Set(OwnerFetchCache.KeyOf("crm.contact", null, "id", BindHost.Organisation, "c1", "p"), answer);
-        cache.TryGet(OwnerFetchCache.KeyOf("crm.contact", null, "id", BindHost.Organisation, "c1", "p"), strict: false, out var hit).Should().BeTrue();
+        cache.Set(OwnerFetchCache.KeyOf("crm.contact", null, "id", BindHost.Organisation, "u1", "c1", "p"), answer);
+        cache.TryGet(OwnerFetchCache.KeyOf("crm.contact", null, "id", BindHost.Organisation, "u1", "c1", "p"), strict: false, out var hit).Should().BeTrue();
         hit!.Rows.Should().ContainSingle().Which.Should().NotBeSameAs(row, "a hit is a clone: a node cannot have two parents");
-        cache.TryGet(OwnerFetchCache.KeyOf("crm.contact", null, "id", Guid.NewGuid(), "c1", "p"), strict: false, out _).Should().BeFalse("another organisation never sees the row");
-        cache.TryGet(OwnerFetchCache.KeyOf("crm.contact", null, "id", BindHost.Organisation, "c1", "other"), strict: false, out _).Should().BeFalse("another plan is another entry");
-        cache.TryGet(OwnerFetchCache.KeyOf("crm.contact", "lines", "id", BindHost.Organisation, "c1", "p"), strict: false, out _).Should().BeFalse("an item target is another entry");
+        cache.TryGet(OwnerFetchCache.KeyOf("crm.contact", null, "id", Guid.NewGuid(), "u1", "c1", "p"), strict: false, out _).Should().BeFalse("another organisation never sees the row");
+        cache.TryGet(OwnerFetchCache.KeyOf("crm.contact", null, "id", BindHost.Organisation, "u1", "c1", "other"), strict: false, out _).Should().BeFalse("another plan is another entry");
+        cache.TryGet(OwnerFetchCache.KeyOf("crm.contact", "lines", "id", BindHost.Organisation, "u1", "c1", "p"), strict: false, out _).Should().BeFalse("an item target is another entry");
 
         // Two references onto one entity through different members of it are two
         // sets of rows. Without the field in the key, whichever resolve ran first inside the
         // TTL answered for both and the other silently inherited its rows.
-        cache.TryGet(OwnerFetchCache.KeyOf("crm.contact", null, "number", BindHost.Organisation, "c1", "p"), strict: false, out _)
+        cache.TryGet(OwnerFetchCache.KeyOf("crm.contact", null, "number", BindHost.Organisation, "u1", "c1", "p"), strict: false, out _)
             .Should().BeFalse("another target field is another join and another entry");
 
         cache.Set("k2", answer);

@@ -105,8 +105,8 @@ public class OwnerFetchCacheTests
         var organisation = BindHost.Organisation;
         var query = BindHost.Request("vehicle.vehicle", """[{ "match": { "matchCode": { "eq": "V-1" } } }, { "project": { "id": 1 } }, { "page": { "limit": 500 } }]""");
 
-        OwnerFetchCache.KeyOf(organisation, query).Should().Be(OwnerFetchCache.KeyOf(organisation, query with { }));
-        OwnerFetchCache.KeyOf(Guid.NewGuid(), query).Should().NotBe(OwnerFetchCache.KeyOf(organisation, query), "another organisation never sees the list");
+        OwnerFetchCache.KeyOf(organisation, "u1", query).Should().Be(OwnerFetchCache.KeyOf(organisation, "u1", query with { }));
+        OwnerFetchCache.KeyOf(Guid.NewGuid(), "u1", query).Should().NotBe(OwnerFetchCache.KeyOf(organisation, "u1", query), "another organisation never sees the list");
 
         foreach (var other in new[]
         {
@@ -116,9 +116,9 @@ public class OwnerFetchCacheTests
             """[{ "match": { "matchCode": { "eq": "V-1", "options": { "caseSensitive": false } } } }, { "project": { "id": 1 } }, { "page": { "limit": 500 } }]""",
             """[{ "match": { "matchCode": { "eq": "V-1" } } }, { "project": { "number": 1 } }, { "page": { "limit": 500 } }]""",
         })
-            OwnerFetchCache.KeyOf(organisation, BindHost.Request("vehicle.vehicle", other)).Should().NotBe(OwnerFetchCache.KeyOf(organisation, query), other);
+            OwnerFetchCache.KeyOf(organisation, "u1", BindHost.Request("vehicle.vehicle", other)).Should().NotBe(OwnerFetchCache.KeyOf(organisation, "u1", query), other);
 
-        OwnerFetchCache.KeyOf(organisation, query with { EntityType = "crm.contact" }).Should().NotBe(OwnerFetchCache.KeyOf(organisation, query));
+        OwnerFetchCache.KeyOf(organisation, "u1", query with { EntityType = "crm.contact" }).Should().NotBe(OwnerFetchCache.KeyOf(organisation, "u1", query));
     }
 
     [Fact]
@@ -129,7 +129,7 @@ public class OwnerFetchCacheTests
 
         using var cache = new OwnerFetchCache(options);
         var drops = OwnerFetchCache.DropsKeyOf(BindHost.Organisation, "logistics", "plan");
-        var row = OwnerFetchCache.KeyOf("logistics.tour", null, "id", BindHost.Organisation, "k1", "plan");
+        var row = OwnerFetchCache.KeyOf("logistics.tour", null, "id", BindHost.Organisation, "u1", "k1", "plan");
 
         cache.SetDrops(drops, ["number"], []);
         cache.Set(row, new OwnerAnswer([new System.Text.Json.Nodes.JsonObject { ["id"] = "k1" }]));
@@ -226,8 +226,8 @@ public class OwnerFetchCacheTests
 
         using var cache = new OwnerFetchCache(options);
         var rows = Enumerable.Range(0, 101).Select(index => new System.Text.Json.Nodes.JsonObject { ["id"] = index }).ToList();
-        var first = OwnerFetchCache.KeyOf("logistics.shipment", null, "id", BindHost.Organisation, "k1", "plan");
-        var second = OwnerFetchCache.KeyOf("logistics.shipment", null, "id", BindHost.Organisation, "k2", "plan");
+        var first = OwnerFetchCache.KeyOf("logistics.shipment", null, "id", BindHost.Organisation, "u1", "k1", "plan");
+        var second = OwnerFetchCache.KeyOf("logistics.shipment", null, "id", BindHost.Organisation, "u1", "k2", "plan");
 
         cache.Set(first, new OwnerAnswer(rows));
         cache.Set(second, new OwnerAnswer(rows));

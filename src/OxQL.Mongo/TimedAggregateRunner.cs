@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using MongoDB.Bson;
+using OxQL.Core.Binding;
 using OxQL.Core.Engine;
 using OxQL.Model;
 
@@ -35,8 +36,10 @@ internal sealed class AggregateRunStats
 /// left to when its last row was read, the rows it returned, and what the runner underneath says of
 /// it (<see cref="AggregateRunStats"/>). It decorates whatever runner the host registered, so the
 /// database's share of a request is known for every command the engine sends, whoever runs it.
+/// What the caller may read (<see cref="RequestContext.Access"/>) is applied to every aggregate here,
+/// the one way the engine and the legacy pipeline have to the database.
 /// </summary>
-internal sealed class TimedAggregateRunner(IAggregateRunner inner) : IAggregateRunner
+internal sealed class TimedAggregateRunner(IAggregateRunner inner, IEntityModelProvider models)
 {
     private readonly IAggregateRunner inner = inner ?? throw new ArgumentNullException(nameof(inner));
 
@@ -46,16 +49,24 @@ internal sealed class TimedAggregateRunner(IAggregateRunner inner) : IAggregateR
     /// <summary>The deadline every aggregate has on this host's side beside its time limit; null runs them without one.</summary>
     public AggregateDeadline? Deadline { get; init; }
 
-    /// <inheritdoc/>
-    public Task<IReadOnlyList<BsonDocument>> AggregateAsync(EntityDef entity, IReadOnlyList<BsonDocument> stages, AggregateRunOptions options, CancellationToken cancellationToken) =>
+    private Task<IReadOnlyList<BsonDocument>> AggregateAsync(EntityDef entity, IReadOnlyList<BsonDocument> stages, AggregateRunOptions options, CancellationToken cancellationToken) =>
         Deadline is { } deadline
             ? deadline.RunAsync(inner, entity, stages, options, cancellationToken)
             : inner.AggregateAsync(entity, stages, options, cancellationToken);
 
-    /// <summary>Runs the aggregate and records it in <paramref name="timing"/> as a command of <paramref name="kind"/>; without a collector it runs unmeasured.</summary>
-    public async Task<IReadOnlyList<BsonDocument>> AggregateAsync(string kind, QueryTiming? timing, EntityDef entity, IReadOnlyList<BsonDocument> stages, AggregateRunOptions options, CancellationToken cancellationToken)
+    /// <summary>
+    /// Runs the aggregate with the access of the request's caller applied and records it in the request's
+    /// collector as a command of <paramref name="kind"/>; without a collector it runs unmeasured.
+    /// </summary>
+    public async Task<IReadOnlyList<BsonDocument>> AggregateAsync(string kind, RequestContext context, EntityDef entity, IReadOnlyList<BsonDocument> stages, AggregateRunOptions options, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(entity);
+        ArgumentNullException.ThrowIfNull(context);
+
+        if (context.Access is { } access)
+            stages = await AccessFilter.ApplyAsync(access, models.Model, entity, stages, cancellationToken).ConfigureAwait(false);
+
+        var timing = context.Timing;
 
         if (timing is null)
             return await AggregateAsync(entity, stages, options, cancellationToken).ConfigureAwait(false);

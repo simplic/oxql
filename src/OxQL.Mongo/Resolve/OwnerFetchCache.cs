@@ -45,11 +45,11 @@ internal sealed record OwnerAnswer(IReadOnlyList<JsonObject> Rows, bool Excluded
 }
 
 /// <summary>
-/// The one in-process cache of what owners answered a keyed fetch, per organisation. Every key
+/// The one in-process cache of what owners answered a keyed fetch, per organisation and user. Every key
 /// starts with the <see cref="OwnerFetchMode"/>, so the two modes never read each other's entries.
 /// <list type="bullet">
 /// <item><b>by keys</b>: one <see cref="OwnerAnswer"/> per target entity, item,
-///   target field, organisation, key and <b>plan hash</b>: the hash of the owner query as sent,
+///   target field, organisation, user, key and <b>plan hash</b>: the hash of the owner query as sent,
 ///   keys left out, so the select, the filter with its variables substituted, the owning row's
 ///   select, the query form and (later) the continued stages all take part. Two requests whose
 ///   variables differ are two plans and never answer for each other inside the TTL. The target
@@ -59,7 +59,7 @@ internal sealed record OwnerAnswer(IReadOnlyList<JsonObject> Rows, bool Excluded
 ///   strict request never reads one: a record created a moment ago must not be refused as
 ///   missing.</item>
 ///   <item><b>by condition</b>: the owner's wire values of the target field, keyed by target entity,
-///   organisation and the hash of the first-page query the owner is sent. A grid paging a filtered list
+///   organisation, user and the hash of the first-page query the owner is sent. A grid paging a filtered list
 ///   asks the same question on every block. How a parent stores its reference member is not part of
 ///   the answer, so each caller encodes the values for its own member.</item>
 /// </list>
@@ -80,10 +80,9 @@ internal sealed record OwnerAnswer(IReadOnlyList<JsonObject> Rows, bool Excluded
 /// revision is not read at all; what was learned before any was named counts as learned of the first.
 /// </para>
 /// <para>
-/// Entries are keyed by organisation, not by user: the cache assumes an owner answers every user of
-/// one organisation alike, as the fleet's owners do (they scope by organisation). An owner that
-/// filters rows per user must not be reached through a host that caches (set
-/// <c>Cache:ResolveTtlSeconds</c> as low as it takes).
+/// Answers are keyed by user, also on a host without an access policy of its own: an owner may
+/// answer two users of one organisation differently (<see cref="OxQL.Core.Engine.IEntityAccessPolicy"/>). What a
+/// user is no longer allowed to read can still be joined from here for <c>Cache:ResolveTtlSeconds</c>.
 /// </para>
 /// </summary>
 public sealed class OwnerFetchCache : IDisposable
@@ -114,8 +113,8 @@ public sealed class OwnerFetchCache : IDisposable
     }
 
     /// <summary>The key of one by-keys answer; <paramref name="item"/> is the item collection of an item target, null for an entity.</summary>
-    internal static string KeyOf(string targetEntity, string? item, string targetField, Guid organisation, string key, string planHash) =>
-        string.Join('|', nameof(OwnerFetchMode.ByKeys), targetEntity, item ?? "", targetField, organisation.ToString("D"), key, planHash);
+    internal static string KeyOf(string targetEntity, string? item, string targetField, Guid organisation, string? user, string key, string planHash) =>
+        string.Join('|', nameof(OwnerFetchMode.ByKeys), targetEntity, item ?? "", targetField, organisation.ToString("D"), user ?? "", key, planHash);
 
     /// <summary>
     /// The plan hash of a by-keys owner query: its wire form built for no keys, so
@@ -143,15 +142,15 @@ public sealed class OwnerFetchCache : IDisposable
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(sent)))[..32];
     }
 
-    /// <summary>The key of one by-condition answer: the organisation and the first-page query its owner is sent.</summary>
-    internal static string KeyOf(Guid organisation, QueryRequest ownerQuery)
+    /// <summary>The key of one by-condition answer: the organisation, the user and the first-page query its owner is sent.</summary>
+    internal static string KeyOf(Guid organisation, string? user, QueryRequest ownerQuery)
     {
         ArgumentNullException.ThrowIfNull(ownerQuery);
 
         var sent = JsonSerializer.Serialize(ownerQuery, OxQLJson.Wire);
         var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(sent)));
 
-        return string.Join('|', nameof(OwnerFetchMode.ByCondition), ownerQuery.EntityType, organisation.ToString("D"), hash);
+        return string.Join('|', nameof(OwnerFetchMode.ByCondition), ownerQuery.EntityType, organisation.ToString("D"), user ?? "", hash);
     }
 
     /// <summary>

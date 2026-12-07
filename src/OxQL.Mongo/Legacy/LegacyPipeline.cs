@@ -41,7 +41,7 @@ internal sealed class LegacyPipeline : ILegacyPipeline
         // Every aggregate is measured into the request's own collector, which the line of a contract 1 request reads the
         // database's share from, and the ceiling stays the pipeline's own: an aggregate the database says nothing of by
         // then, and the margin after it, is given up on.
-        this.runner = new TimedAggregateRunner(runner ?? throw new ArgumentNullException(nameof(runner)))
+        this.runner = new TimedAggregateRunner(runner ?? throw new ArgumentNullException(nameof(runner)), models)
         {
             Deadline = new AggregateDeadline(time ?? TimeProvider.System, options.Execution.ClientDeadlineMarginMs),
         };
@@ -74,6 +74,9 @@ internal sealed class LegacyPipeline : ILegacyPipeline
         // The 1.1 registry held the entity ids without regard to case; the model holds them, and the ids an entity retired, lower-cased.
         if (string.IsNullOrWhiteSpace(read.EntityType) || !models.Model.TryResolve(read.EntityType.Trim().ToLowerInvariant(), out var entity, out _))
             return Refused([LegacyValidator.Error("UNKNOWN_TYPE", $"No OxQL type registration found for entity type '{read.EntityType}'.")]);
+
+        if (!context.Internal && context.Access is { } access && !(await access.EntityAsync(entity.Id, cancellationToken).ConfigureAwait(false)).Allowed)
+            return QueryOutcome.Of(Refusal.ReadDenied(entity.Id));
 
         if (read.Faulty)
             return Fault("The request holds null where a stage or a sort entry stands.");
@@ -126,7 +129,7 @@ internal sealed class LegacyPipeline : ILegacyPipeline
 
         try
         {
-            rows = (await runner.AggregateAsync(QueryTiming.Page, context.Timing, entity, aggregate.Page, Run(), cancellationToken).ConfigureAwait(false)).ToList();
+            rows = (await runner.AggregateAsync(QueryTiming.Page, context, entity, aggregate.Page, Run(), cancellationToken).ConfigureAwait(false)).ToList();
             more = rows.Count > aggregate.Limit;
 
             if (more)
@@ -134,7 +137,7 @@ internal sealed class LegacyPipeline : ILegacyPipeline
 
             // The count follows the page, as it did: one aggregate after the other.
             if (aggregate.Count is { } count)
-                total = (await runner.AggregateAsync(QueryTiming.Count, context.Timing, entity, count, Run(), cancellationToken).ConfigureAwait(false)).FirstOrDefault() is { } counted && counted.Contains("totalCount") ? counted["totalCount"].ToInt64() : 0;
+                total = (await runner.AggregateAsync(QueryTiming.Count, context, entity, count, Run(), cancellationToken).ConfigureAwait(false)).FirstOrDefault() is { } counted && counted.Contains("totalCount") ? counted["totalCount"].ToInt64() : 0;
         }
         catch (Exception exception) when (exception is MongoExecutionTimeoutException or TimeoutException)
         {

@@ -1533,13 +1533,26 @@ owning service, owners in parallel:
 - **Security** is that of a remote resolve: the internal route is admitted by the internal key and
   scoped by the forwarded identity; continued stages read owner entities under the caller's
   organisation, which that user can already query directly. The owner-fetch cache below is keyed by
-  organisation, not by user: it assumes an owner answers every user of an organisation alike, as the
-  fleet's owners do (they scope by organisation only). An owner that filters rows per user must not
-  be reached through a caching host.
+  organisation and user, so an owner may answer two users differently (its access policy).
+
+**The access policy.** A host that registers an `IEntityAccessPolicy` (scoped) says per entity what
+the caller may read beside the organisation scope: nothing, everything, or the rows a filter keeps.
+It is applied to every aggregate right before it is sent, contract 1 included: in front of the
+queried entity and inside every join.
+
+- A queried entity the caller may not read is 403 `ACCESS_DENIED`.
+- A joined one answers nothing: the row stays, the join is missing. The same holds for another
+  service's join, which asks the owner as an internal call and is answered no rows.
+- A contract 1 `lookup` into a collection no entity is stored in reads nothing, unless the policy
+  says otherwise (`CollectionAsync`).
+- Where several entities are stored in one collection, a join into it applies the access of all.
+- The filter runs under the aggregate's collation: in a query that folds case, its text comparisons
+  fold case too. Compare ids rather than text where that matters.
+- Joined rows already in the owner-fetch cache are served to the same user until they expire.
 
 **The owner-fetch cache** holds, per mode, the owner's answers for `Cache:ResolveTtlSeconds` (60 s),
 at most `Cache:OwnerFetchCacheMaxEntries` rows or ids (an answer weighs the rows it holds). A by-keys entry is keyed by target entity,
-item, target field, organisation, key and a hash of the substituted owner query without its keys
+item, target field, organisation, user, key and a hash of the substituted owner query without its keys
 (the paths asked, filter, continued stages, case), so requests that differ in any of these, or
 in their variables, never share an entry. The query hashed is the one sent, so without the paths
 dropped for the target: once a drop is forgotten the query asks the path again and is another entry,
@@ -1553,7 +1566,7 @@ what the data says of them (`not_found`, `excluded`, `ambiguous`, `invalid_key`,
 an answer is kept for the negative lifetime and is not read by a strict request either. A report
 of anything else (an owner that did not answer, a list the owner cut, a truncation that only
 counts rows) leaves the chunk unkept, and so do the keys of a cut answer. The semi-join's ids are
-keyed by organisation and the first-page owner query.
+keyed by organisation, user and the first-page owner query.
 
 **Contract header hint.** A request without the contract header is contract 1 while
 `Compat:Enabled` is on, which is the likeliest mistake when a query is pasted into a report data

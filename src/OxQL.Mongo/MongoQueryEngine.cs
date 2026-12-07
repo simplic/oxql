@@ -58,7 +58,7 @@ public sealed partial class MongoQueryEngine : IQueryEngine, IEngineFeatures
         this.cursors = cursors ?? throw new ArgumentNullException(nameof(cursors));
         this.options = options ?? throw new ArgumentNullException(nameof(options));
         // Every aggregate is measured and has a deadline on this side beside the limit the database applies to it.
-        this.runner = runner as TimedAggregateRunner ?? new TimedAggregateRunner(runner ?? throw new ArgumentNullException(nameof(runner)))
+        this.runner = new TimedAggregateRunner(runner ?? throw new ArgumentNullException(nameof(runner)), models)
         {
             Deadline = new AggregateDeadline(time ?? TimeProvider.System, options.Execution.ClientDeadlineMarginMs),
         };
@@ -133,6 +133,12 @@ public sealed partial class MongoQueryEngine : IQueryEngine, IEngineFeatures
             return QueryOutcome.Of(failed.Refusal);
 
         var bound = ((BindOutcome.Bound)binding).Pipeline;
+
+        // What the caller may not read at all is refused. On an internal call the entity is what another query
+        // joins: it answers no rows (AccessFilter), and the row it is joined to stays.
+        if (!context.Internal && context.Access is { } access && !(await access.EntityAsync(bound.Entity.Id, cancellationToken).ConfigureAwait(false)).Allowed)
+            return QueryOutcome.Of(Refusal.ReadDenied(bound.Entity.Id));
+
         var compiling = QueryTiming.Now;
         var compiled = MongoCompiler.Compile(bound, CompileOptionsFor(context));
 
@@ -232,15 +238,15 @@ public sealed partial class MongoQueryEngine : IQueryEngine, IEngineFeatures
             // page exists, and room for one more. A batch of exactly what the pipeline's own $limit lets
             // through leaves the cursor open (the server has not seen its end yet), and the driver then
             // sends a getMore that returns nothing; one above it, the first reply closes the cursor.
-            pageTask = runner.AggregateAsync(QueryTiming.Page, timing, bound.Entity, compiled.PageStages, runOptions with { BatchSize = compiled.Limit + 2 }, aggregates.Token);
+            pageTask = runner.AggregateAsync(QueryTiming.Page, context, bound.Entity, compiled.PageStages, runOptions with { BatchSize = compiled.Limit + 2 }, aggregates.Token);
             if (step is not null && !countAfterPage)
             {
                 countTimer = Stopwatch.StartNew();
-                countTask = runner.AggregateAsync(QueryTiming.Count, timing, bound.Entity, compiled.CountStages!, runOptions with { MaxTimeMs = Math.Clamp(step.BudgetMs, 1, runOptions.MaxTimeMs) }, counting.Token);
+                countTask = runner.AggregateAsync(QueryTiming.Count, context, bound.Entity, compiled.CountStages!, runOptions with { MaxTimeMs = Math.Clamp(step.BudgetMs, 1, runOptions.MaxTimeMs) }, counting.Token);
             }
             else if (step is null && compiled.CountStages is not null)
             {
-                countTask = runner.AggregateAsync(QueryTiming.Count, timing, bound.Entity, compiled.CountStages, runOptions, aggregates.Token);
+                countTask = runner.AggregateAsync(QueryTiming.Count, context, bound.Entity, compiled.CountStages, runOptions, aggregates.Token);
             }
 
             // Whatever ends this request before the count is read (the caller giving up while the
@@ -252,7 +258,7 @@ public sealed partial class MongoQueryEngine : IQueryEngine, IEngineFeatures
             if (strict)
                 foreach (var probe in compiled.TruncationProbes)
                 {
-                    probeTasks.Add(runner.AggregateAsync(QueryTiming.Probe, timing, bound.Entity, probe.Stages, runOptions, aggregates.Token));
+                    probeTasks.Add(runner.AggregateAsync(QueryTiming.Probe, context, bound.Entity, probe.Stages, runOptions, aggregates.Token));
                     Observe(probeTasks[^1]);
                 }
 
@@ -317,7 +323,7 @@ public sealed partial class MongoQueryEngine : IQueryEngine, IEngineFeatures
         if (hasNextPage && countAfterPage && page.Count > 0)
         {
             countTimer = Stopwatch.StartNew();
-            countTask = runner.AggregateAsync(QueryTiming.Count, timing, bound.Entity, compiled.CountStages!, runOptions with { MaxTimeMs = Math.Clamp(step!.BudgetMs, 1, runOptions.MaxTimeMs) }, counting.Token);
+            countTask = runner.AggregateAsync(QueryTiming.Count, context, bound.Entity, compiled.CountStages!, runOptions with { MaxTimeMs = Math.Clamp(step!.BudgetMs, 1, runOptions.MaxTimeMs) }, counting.Token);
             Observe(countTask);
         }
         var losses = new List<Diagnostic>();
@@ -508,7 +514,7 @@ public sealed partial class MongoQueryEngine : IQueryEngine, IEngineFeatures
 
         try
         {
-            answered = await runner.AggregateAsync(QueryTiming.Values, timing, bound.Entity, compiled.PageStages, runOptions, cancellationToken).ConfigureAwait(false);
+            answered = await runner.AggregateAsync(QueryTiming.Values, context, bound.Entity, compiled.PageStages, runOptions, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
         {
@@ -642,7 +648,7 @@ public sealed partial class MongoQueryEngine : IQueryEngine, IEngineFeatures
                 else if (parentsAt is { } later)
                     step.RemoveRange(filterIsTheBounds ? later - 1 : later, filterIsTheBounds ? 2 : 1);
 
-                var rows = await runner.AggregateAsync(QueryTiming.CountRung, context.Timing, bound.Entity, [.. step, new BsonDocument("$limit", rung + 1), new BsonDocument("$count", "n")], runOptions with { MaxTimeMs = (int)left }, cancellationToken).ConfigureAwait(false);
+                var rows = await runner.AggregateAsync(QueryTiming.CountRung, context, bound.Entity, [.. step, new BsonDocument("$limit", rung + 1), new BsonDocument("$count", "n")], runOptions with { MaxTimeMs = (int)left }, cancellationToken).ConfigureAwait(false);
                 var found = rows is { Count: > 0 } && rows[0].TryGetValue("n", out var n) ? n.ToInt64() : 0;
                 var ms = (long)time.GetElapsedTime(start).TotalMilliseconds;
 

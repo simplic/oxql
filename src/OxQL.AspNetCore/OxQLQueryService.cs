@@ -39,6 +39,7 @@ public sealed class OxQLQueryService : IOxQLQueryService
     private readonly OxQLOptions options;
     private readonly IEntityModelProvider models;
     private readonly IAddonDefinitionSource addons;
+    private readonly IEntityAccessPolicy? access;
     private readonly IHttpContextAccessor? httpContextAccessor;
     private readonly ILogger compatLog;
     private readonly ILogger faultLog;
@@ -56,8 +57,10 @@ public sealed class OxQLQueryService : IOxQLQueryService
         IHttpContextAccessor? httpContextAccessor = null,
         ILoggerFactory? loggerFactory = null,
         // LEGACY(compat.v1): remove with src/OxQL.AspNetCore/Legacy.
-        Legacy.LegacyRoute? legacy = null)
+        Legacy.LegacyRoute? legacy = null,
+        IEntityAccessPolicy? access = null)
     {
+        this.access = access;
         this.legacy = legacy;
         this.engine = engine ?? throw new ArgumentNullException(nameof(engine));
         this.scope = scope ?? throw new ArgumentNullException(nameof(scope));
@@ -516,6 +519,7 @@ public sealed class OxQLQueryService : IOxQLQueryService
             Organisation = await scope.OrganisationAsync(httpContext, cancellationToken),
             Contract = ContractOf(httpContext),
             AddonSource = addons,
+            Access = access,
             Options = options,
             UserId = scope.UserId(httpContext),
             // The scope provider may read the correlation off a caller's header; every log line reads it from here.

@@ -110,6 +110,51 @@ public static class ServiceCollectionExtensions
         return services;
     }
 
+    /// <summary>
+    /// Registers the host's dynamic entities: entities it defines at runtime, per organisation, which a
+    /// contract 2 request queries like the ones the host declares in code. <typeparamref name="TSource"/>
+    /// is resolved per request; <paramref name="namespace"/> is the first segment of every dynamic
+    /// entity's id, the host's OxQL namespace. The bounds are the <c>OxQL:Dynamic</c> options.
+    /// </summary>
+    /// <exception cref="ArgumentException"><paramref name="namespace"/> is not the first segment of an entity id.</exception>
+    public static IServiceCollection AddOxQLDynamicEntities<TSource>(this IServiceCollection services, string @namespace)
+        where TSource : class, Model.Dynamic.IDynamicEntitySource
+    {
+        services.TryAddScoped<Model.Dynamic.IDynamicEntitySource, TSource>();
+
+        return services.AddDynamicEntityModels(@namespace);
+    }
+
+    /// <summary>
+    /// Registers the host's dynamic entities with a source the host builds itself, once per request
+    /// (see <see cref="AddOxQLDynamicEntities{TSource}(IServiceCollection, string)"/>).
+    /// </summary>
+    /// <exception cref="ArgumentException"><paramref name="namespace"/> is not the first segment of an entity id.</exception>
+    public static IServiceCollection AddOxQLDynamicEntities(this IServiceCollection services, string @namespace, Func<IServiceProvider, Model.Dynamic.IDynamicEntitySource> source)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+
+        services.TryAddScoped(source);
+
+        return services.AddDynamicEntityModels(@namespace);
+    }
+
+    private static IServiceCollection AddDynamicEntityModels(this IServiceCollection services, string @namespace)
+    {
+        if (!Model.Dynamic.DynamicEntityComposer.IsNamespace(@namespace))
+            throw new ArgumentException(
+                $"'{@namespace}' cannot be the namespace of dynamic entities: the first segment of an entity id is a lower-case letter followed by lower-case letters, digits and '_'.",
+                nameof(@namespace));
+
+        services.TryAddSingleton(provider => new Dynamic.DynamicEntityModels(
+            provider.GetRequiredService<Core.Engine.IEntityModelProvider>(),
+            provider.GetRequiredService<OxQLOptions>(),
+            @namespace,
+            provider.GetService<Microsoft.Extensions.Logging.ILogger<Dynamic.DynamicEntityModels>>()));
+
+        return services;
+    }
+
     /// <summary>Refuses to start when no scope provider is registered.</summary>
     private sealed class ScopeProviderStartupFilter(IServiceProvider provider) : IStartupFilter
     {

@@ -1,0 +1,999 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using FluentAssertions;
+using MongoDB.Bson;
+using OxQL.Model;
+using OxQL.Model.Build;
+using OxQL.Model.Dynamic;
+using OxQL.Tests.Model.Fixtures;
+using Xunit;
+
+namespace OxQL.Tests.Model;
+
+/// <summary>
+/// The composition of a host's model with one organisation's dynamic entities: what the subset
+/// admits, what each rule leaves out, what is published of the accepted set, and that the host's
+/// own model is read and never written.
+/// </summary>
+public class DynamicEntityComposerTests
+{
+    private const string Kpi = "probe.kpi_daily";
+
+    private static readonly DynamicEntityOptions Options = new() { Namespace = "probe" };
+
+    private static readonly EntityModel Host = ProbeModel.Document();
+
+    /// <summary>One entity that uses every kind of the subset, and the two structural types it holds.</summary>
+    private const string Full = """
+        {
+          "probe.kpi_daily": {
+            "displayName": "Daily KPI",
+            "description": "One row per day and vehicle.",
+            "entity": true,
+            "properties": [
+              { "name": "id", "storageName": "_id", "kind": "guid", "nullable": false },
+              { "name": "organizationId", "storageName": "OrganizationId", "kind": "guid", "nullable": false },
+              { "name": "name", "storageName": "name", "kind": "string", "nullable": true, "displayName": "Title",
+                "constraints": { "maxLength": 80 } },
+              { "name": "trips", "storageName": "trips", "kind": "long", "nullable": true },
+              { "name": "revenue", "storageName": "revenue", "kind": "decimal", "nullable": true,
+                "deprecated": { "replacedBy": "netRevenue", "note": "Gross of discounts." } },
+              { "name": "netRevenue", "storageName": "net_revenue", "kind": "decimal", "nullable": true,
+                "description": "Revenue after discounts." },
+              { "name": "closed", "storageName": "closed", "kind": "bool", "nullable": false },
+              { "name": "day", "storageName": "day", "kind": "dateTime", "nullable": false },
+              { "name": "vehicleId", "storageName": "vehicleId", "kind": "guid", "nullable": true },
+              { "name": "route", "storageName": "route", "kind": "object", "type": "#/types/t_kpiRoute", "nullable": true },
+              { "name": "stops", "storageName": "stops", "kind": "array", "of": { "kind": "object", "type": "#/types/t_kpiStop" }, "nullable": true },
+              { "name": "tags", "storageName": "tags", "kind": "array", "of": { "kind": "string" }, "nullable": true },
+              { "name": "raw", "storageName": "raw", "kind": "unknown", "nullable": true }
+            ]
+          },
+          "t_kpiRoute": {
+            "description": "Where the day went.",
+            "properties": [
+              { "name": "from", "storageName": "from", "kind": "string", "nullable": true },
+              { "name": "first", "storageName": "first", "kind": "object", "type": "#/types/t_kpiStop", "nullable": true }
+            ]
+          },
+          "t_kpiStop": {
+            "properties": [
+              { "name": "id", "storageName": "Id", "kind": "guid", "nullable": false },
+              { "name": "city", "storageName": "city", "kind": "string", "nullable": true },
+              { "name": "weight", "storageName": "weight", "kind": "decimal", "nullable": true }
+            ]
+          }
+        }
+        """;
+
+    private static readonly IReadOnlyDictionary<string, EntityStorage> KpiStorage =
+        new Dictionary<string, EntityStorage>(StringComparer.Ordinal) { [Kpi] = new("analytics_ds_kpi_daily") };
+
+    private static DynamicEntitySet Set(string types, IReadOnlyDictionary<string, EntityStorage>? storage = null) =>
+        new(JsonSerializer.Deserialize<JsonElement>(types), storage ?? KpiStorage);
+
+    private static DynamicEntitySet Set(JsonNode types, IReadOnlyDictionary<string, EntityStorage>? storage = null) =>
+        Set(types.ToJsonString(), storage);
+
+    private static DynamicEntityComposition Compose(string types, IReadOnlyDictionary<string, EntityStorage>? storage = null, DynamicEntityOptions? options = null) =>
+        DynamicEntityComposer.Compose(Host, Set(types, storage), options ?? Options);
+
+    /// <summary>The full set with one change made to it.</summary>
+    private static DynamicEntityComposition Changed(Action<JsonObject> change, IReadOnlyDictionary<string, EntityStorage>? storage = null)
+    {
+        var types = JsonNode.Parse(Full)!.AsObject();
+
+        change(types);
+
+        return DynamicEntityComposer.Compose(Host, Set(types, storage), Options);
+    }
+
+    private static JsonObject Property(JsonObject types, string entry, string name) =>
+        types[entry]!["properties"]!.AsArray().Select(property => property!.AsObject()).Single(property => property["name"]!.GetValue<string>() == name);
+
+    private static JsonObject NewProperty(string name, string kind = "string") =>
+        new() { ["name"] = name, ["storageName"] = name, ["kind"] = kind, ["nullable"] = true };
+
+    private static string Canonical(EntityModel model) => ModelAssembler.Canonical(model.Entities.Values, model.TypePool.Values);
+
+    [Fact]
+    public void An_entity_of_every_kind_of_the_subset_is_composed_into_the_model()
+    {
+        var composition = Compose(Full);
+
+        composition.Findings.Should().BeEmpty();
+        composition.Entities.Should().Equal(Kpi);
+
+        var entity = composition.Model.Entities[Kpi];
+
+        entity.IsDynamic.Should().BeTrue();
+        entity.ClrType.Should().BeNull();
+        entity.Collection.Should().Be("analytics_ds_kpi_daily");
+        entity.Database.Should().BeNull();
+        entity.Extendable.Should().BeFalse();
+        entity.DisplayName.Should().Be("Daily KPI");
+        entity.Root.Description.Should().Be("One row per day and vehicle.");
+        entity.Key!.Wire.Should().Be("id");
+        entity.Key.Storage.Should().Be("_id");
+        entity.Display!.Wire.Should().Be("name");
+        entity.Namespace.Should().Be("probe");
+        entity.RetiredIds.Should().BeEmpty();
+
+        PathSnapshot.Of(entity).Select(path => $"{path.Wire} -> {path.Storage} {path.Kind}/{path.LeafKind} f={path.Filterable} s={path.Sortable} a={path.CollectionAncestors}").Should().Equal(
+            "id -> _id guid/guid f=True s=True a=0",
+            "organizationId -> OrganizationId guid/guid f=True s=True a=0",
+            "name -> name string/string f=True s=True a=0",
+            "trips -> trips long/long f=True s=True a=0",
+            "revenue -> revenue decimal/decimal f=True s=True a=0",
+            "netRevenue -> net_revenue decimal/decimal f=True s=True a=0",
+            "closed -> closed bool/bool f=True s=True a=0",
+            "day -> day dateTime/dateTime f=True s=True a=0",
+            "vehicleId -> vehicleId guid/guid f=True s=True a=0",
+            "route -> route object/object f=False s=False a=0",
+            "route.from -> route.from string/string f=True s=True a=0",
+            "route.first -> route.first object/object f=False s=False a=0",
+            "route.first.id -> route.first.Id guid/guid f=True s=True a=0",
+            "route.first.city -> route.first.city string/string f=True s=True a=0",
+            "route.first.weight -> route.first.weight decimal/decimal f=True s=True a=0",
+            "stops -> stops array/object f=False s=False a=0",
+            "stops.id -> stops.Id guid/guid f=True s=False a=1",
+            "stops.city -> stops.city string/string f=True s=False a=1",
+            "stops.weight -> stops.weight decimal/decimal f=True s=False a=1",
+            "tags -> tags array/string f=True s=False a=0",
+            "raw -> raw unknown/unknown f=False s=False a=0");
+    }
+
+    [Fact]
+    public void Each_kind_is_bound_in_the_one_representation_the_host_stores_it_in()
+    {
+        var entity = Compose(Full).Model.Entities[Kpi];
+
+        entity.Path("id")!.Shape.Representation.Should().Be(new Representation(BsonType.Binary, GuidRepresentation.Standard));
+        entity.Path("organizationId")!.Shape.Representation.Should().Be(new Representation(BsonType.Binary, GuidRepresentation.Standard));
+        entity.Path("name")!.Shape.Representation.Should().Be(Representation.Of(BsonType.String));
+        entity.Path("trips")!.Shape.Representation.Should().Be(Representation.Of(BsonType.Int64));
+        entity.Path("revenue")!.Shape.Representation.Should().Be(Representation.Of(BsonType.Decimal128));
+        entity.Path("closed")!.Shape.Representation.Should().Be(Representation.Of(BsonType.Boolean));
+        entity.Path("day")!.Shape.Representation.Should().Be(Representation.Of(BsonType.DateTime));
+        entity.Path("tags")!.Shape.Leaf.Representation.Should().Be(Representation.Of(BsonType.String));
+        entity.Path("raw")!.Shape.Representation.Should().Be(Representation.None);
+    }
+
+    [Fact]
+    public void What_a_member_says_beside_its_shape_is_read_as_a_static_members_is()
+    {
+        var entity = Compose(Full).Model.Entities[Kpi];
+
+        entity.Path("name")!.Member.DisplayName.Should().Be("Title");
+        entity.Path("name")!.Member.Constraints.Should().Be(new ConstraintsDef { MaxLength = 80 });
+        entity.Path("name")!.Member.Nullable.Should().BeTrue();
+        entity.Path("closed")!.Member.Nullable.Should().BeFalse();
+        entity.Path("netRevenue")!.Member.Description.Should().Be("Revenue after discounts.");
+        entity.Path("netRevenue")!.Member.Deprecated.Should().BeNull();
+        entity.Path("revenue")!.Member.Deprecated.Should().Be(new DeprecationDef { ReplacedBy = "netRevenue", Note = "Gross of discounts." });
+        entity.Path("route")!.Shape.Type!.Description.Should().Be("Where the day went.");
+    }
+
+    [Fact]
+    public void The_composed_model_holds_the_hosts_entities_and_types_by_reference_beside_the_new_ones()
+    {
+        var composition = Compose(Full);
+
+        composition.Model.Should().NotBeSameAs(Host);
+        composition.Model.Entities.Keys.Should().Equal(Host.Entities.Keys.Append(Kpi).Order(StringComparer.Ordinal));
+        composition.Model.TypePool.Keys.Should().Equal(Host.TypePool.Keys.Concat([Kpi, "t_kpiRoute", "t_kpiStop"]).Order(StringComparer.Ordinal));
+
+        foreach (var (id, entity) in Host.Entities)
+            composition.Model.Entities[id].Should().BeSameAs(entity);
+
+        foreach (var (id, type) in Host.TypePool)
+            composition.Model.TypePool[id].Should().BeSameAs(type);
+
+        composition.Model.RetiredIds.Should().BeSameAs(Host.RetiredIds);
+        composition.Model.Findings.Should().BeSameAs(Host.Findings);
+        composition.Model.TryResolve("probe.orders_old", out var order, out var retired).Should().BeTrue();
+        order.Should().BeSameAs(Host.Entities["probe.order"]);
+        retired.Should().BeTrue();
+        composition.Model.Fingerprint.Should().NotBe(Host.Fingerprint);
+        Compose(Full).Model.Fingerprint.Should().Be(composition.Model.Fingerprint, "equal models have equal fingerprints");
+    }
+
+    [Fact]
+    public void The_accepted_set_is_published_in_canonical_form_with_what_follows_from_the_members()
+    {
+        var composition = Compose(Full);
+
+        composition.Types.Should().Be(
+            """{"probe.kpi_daily":{"displayName":"Daily KPI","description":"One row per day and vehicle.","entity":true,"aliases":[],"key":["id"],"display":"name","extendable":false,"queryable":true,"notFilterable":[],"notSortable":[],"items":[],"properties":["""
+            + """{"name":"id","kind":"guid","nullable":false},"""
+            + """{"name":"organizationId","kind":"guid","nullable":false},"""
+            + """{"name":"name","storageName":"name","kind":"string","nullable":true,"displayName":"Title","constraints":{"maxLength":80}},"""
+            + """{"name":"trips","storageName":"trips","kind":"long","nullable":true},"""
+            + """{"name":"revenue","storageName":"revenue","kind":"decimal","nullable":true,"deprecated":{"replacedBy":"netRevenue","note":"Gross of discounts."}},"""
+            + """{"name":"netRevenue","storageName":"net_revenue","kind":"decimal","nullable":true,"description":"Revenue after discounts."},"""
+            + """{"name":"closed","storageName":"closed","kind":"bool","nullable":false},"""
+            + """{"name":"day","storageName":"day","kind":"dateTime","nullable":false},"""
+            + """{"name":"vehicleId","storageName":"vehicleId","kind":"guid","nullable":true},"""
+            + """{"name":"route","storageName":"route","kind":"object","type":"#/types/t_kpiRoute","nullable":true},"""
+            + """{"name":"stops","storageName":"stops","kind":"array","of":{"kind":"object","type":"#/types/t_kpiStop"},"nullable":true},"""
+            + """{"name":"tags","storageName":"tags","kind":"array","of":{"kind":"string"},"nullable":true},"""
+            + """{"name":"raw","storageName":"raw","kind":"unknown","nullable":true}]},"""
+            + "\"t_kpiRoute\":" + """{"description":"Where the day went.","properties":["""
+            + """{"name":"from","storageName":"from","kind":"string","nullable":true},"""
+            + """{"name":"first","storageName":"first","kind":"object","type":"#/types/t_kpiStop","nullable":true}]},"""
+            + "\"t_kpiStop\":" + """{"properties":["""
+            + """{"name":"id","storageName":"Id","kind":"guid","nullable":false},"""
+            + """{"name":"city","storageName":"city","kind":"string","nullable":true},"""
+            + """{"name":"weight","storageName":"weight","kind":"decimal","nullable":true}]}}""");
+
+        composition.Revision.Should().Be("sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(composition.Types))));
+    }
+
+    [Fact]
+    public void The_same_set_written_another_way_is_published_as_the_same_bytes_under_the_same_revision()
+    {
+        var types = JsonNode.Parse(Full)!.AsObject();
+
+        // The entries in another order, the members of one in another order, what follows stated, absent members as null, a bare pointer.
+        var reordered = new JsonObject();
+
+        foreach (var (id, entry) in types.Reverse().ToList())
+            reordered[id] = entry!.DeepClone();
+
+        var kpi = reordered[Kpi]!.AsObject();
+        var restated = new JsonObject
+        {
+            ["properties"] = kpi["properties"]!.DeepClone(),
+            ["items"] = new JsonArray(),
+            ["notSortable"] = new JsonArray(),
+            ["notFilterable"] = new JsonArray(),
+            ["queryable"] = true,
+            ["extendable"] = false,
+            ["display"] = "name",
+            ["key"] = new JsonArray("id"),
+            ["aliases"] = new JsonArray(),
+            ["operations"] = null,
+            ["entity"] = true,
+            ["description"] = "One row per day and vehicle.",
+            ["displayName"] = "Daily KPI",
+        };
+
+        reordered[Kpi] = restated;
+        Property(reordered, Kpi, "route")["type"] = "t_kpiRoute";
+        Property(reordered, Kpi, "trips")["description"] = null;
+        reordered["t_kpiStop"]!["entity"] = false;
+
+        var composition = DynamicEntityComposer.Compose(Host, Set(reordered), Options);
+
+        composition.Findings.Should().BeEmpty();
+        composition.Types.Should().Be(Compose(Full).Types);
+        composition.Revision.Should().Be(Compose(Full).Revision);
+    }
+
+    [Fact]
+    public void What_is_published_reads_back_as_the_model_that_binds()
+    {
+        var composition = Compose(Full);
+        var document = $$"""{"schemaVersion":"1.1","types":{{composition.Types}}}""";
+        var read = DocumentModelBuilder.Build(document, new DocumentModelOptions { Storage = KpiStorage });
+
+        read.Findings.Should().BeEmpty();
+        PathSnapshot.Of(read.Entities[Kpi]).Should().Equal(PathSnapshot.Of(composition.Model.Entities[Kpi]));
+        read.Entities[Kpi].Paths.Select(path => path.Shape.Leaf.Representation)
+            .Should().Equal(composition.Model.Entities[Kpi].Paths.Select(path => path.Shape.Leaf.Representation));
+    }
+
+    [Fact]
+    public void A_text_outside_ascii_is_published_escaped()
+    {
+        var composition = Changed(types => types[Kpi]!["displayName"] = "Tägliche Kennzahl");
+
+        composition.Types.Should().Contain("\"displayName\":\"T\\u00E4gliche Kennzahl\"");
+        composition.Types.Should().MatchRegex("^[\\x20-\\x7E]+$");
+        composition.Model.Entities[Kpi].DisplayName.Should().Be("Tägliche Kennzahl");
+    }
+
+    [Fact]
+    public void The_hosts_model_says_after_a_composition_what_it_said_before()
+    {
+        var host = ProbeModel.Document();
+        var before = Canonical(host);
+        var fingerprint = host.Fingerprint;
+        var entities = host.Entities.ToList();
+        var pool = host.TypePool.ToList();
+        var paths = host.Entities.Values.ToDictionary(entity => entity.Id, entity => entity.Paths);
+
+        var compositions = new DynamicEntityComposition[64];
+
+        Parallel.For(0, compositions.Length, index =>
+        {
+            // Every second one leaves the entity out, so both ways through the composer run side by side.
+            var types = JsonNode.Parse(Full)!.AsObject();
+
+            if (index % 2 == 1)
+                Property(types, "t_kpiStop", "city")["kind"] = "int";
+
+            compositions[index] = DynamicEntityComposer.Compose(host, Set(types), Options);
+        });
+
+        Canonical(host).Should().Be(before);
+        host.Fingerprint.Should().Be(fingerprint);
+        host.Entities.Should().Equal(entities);
+        host.TypePool.Should().Equal(pool);
+        host.Entities.Values.Should().OnlyContain(entity => ReferenceEquals(entity.Paths, paths[entity.Id]) && !entity.IsDynamic);
+
+        for (var index = 0; index < compositions.Length; index++)
+        {
+            if (index % 2 == 1)
+            {
+                compositions[index].Model.Should().BeSameAs(host);
+                continue;
+            }
+
+            compositions[index].Types.Should().Be(compositions[0].Types);
+            compositions[index].Model.Fingerprint.Should().Be(compositions[0].Model.Fingerprint);
+            compositions[index].Model.Entities[Kpi].Should().NotBeSameAs(compositions[(index + 2) % compositions.Length].Model.Entities[Kpi], "each composition builds entities of its own");
+        }
+    }
+
+    [Fact]
+    public void A_set_that_is_no_types_object_describes_nothing()
+    {
+        var composition = Compose("[]");
+
+        composition.Model.Should().BeSameAs(Host);
+        composition.Entities.Should().BeEmpty();
+        composition.Types.Should().Be("{}");
+        composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding => finding.Code == BuildCodes.DynamicSetUnreadable && finding.Target == "probe");
+    }
+
+    [Fact]
+    public void An_empty_set_is_the_hosts_own_model()
+    {
+        var composition = Compose("{}");
+
+        composition.Model.Should().BeSameAs(Host);
+        composition.Findings.Should().BeEmpty();
+        composition.Types.Should().Be("{}");
+        composition.Revision.Should().Be("sha256:" + Convert.ToHexStringLower(SHA256.HashData("{}"u8)));
+    }
+
+    [Theory]
+    [InlineData("probe.Kpi")]
+    [InlineData("probe.kpi-daily")]
+    [InlineData("probe.")]
+    [InlineData("probe..kpi")]
+    [InlineData("probe.1kpi")]
+    [InlineData("probe")]
+    [InlineData("kpi_daily")]
+    [InlineData("other.kpi_daily")]
+    [InlineData("probes.kpi_daily")]
+    [InlineData("t_")]
+    [InlineData("t_Stop")]
+    [InlineData("T_stop")]
+    public void An_id_that_is_neither_an_entity_id_of_the_namespace_nor_a_structural_id_is_left_out(string id)
+    {
+        var composition = Changed(types => types[id] = types[Kpi]!.DeepClone(), Storage(Kpi, id));
+
+        composition.Entities.Should().Equal(Kpi);
+        composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding => finding.Code == BuildCodes.DynamicIdInvalid && finding.Target == id);
+    }
+
+    [Fact]
+    public void An_id_of_more_than_two_segments_is_an_entity_id()
+    {
+        var composition = Changed(types => types["probe.kpi.daily_2"] = types[Kpi]!.DeepClone(), Storage(Kpi, "probe.kpi.daily_2"));
+
+        composition.Findings.Should().BeEmpty();
+        composition.Entities.Should().Equal("probe.kpi.daily_2", Kpi);
+    }
+
+    [Theory]
+    [InlineData("probe.order", "an entity of the host")]
+    [InlineData("probe.orders_old", "a retired id of the host")]
+    public void An_entity_id_the_hosts_model_has_is_left_out(string id, string because)
+    {
+        var composition = Changed(types => types[id] = types[Kpi]!.DeepClone(), Storage(Kpi, id));
+
+        composition.Entities.Should().Equal(new[] { Kpi }, because);
+        composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding => finding.Code == BuildCodes.DynamicIdTaken && finding.Target == id);
+        composition.Model.Entities["probe.order"].Should().BeSameAs(Host.Entities["probe.order"]);
+    }
+
+    [Fact]
+    public void A_structural_id_of_the_hosts_pool_is_left_out_with_the_entity_that_holds_it()
+    {
+        var composition = Changed(types =>
+        {
+            types["t_address"] = types["t_kpiStop"]!.DeepClone();
+            Property(types, Kpi, "route")["type"] = "#/types/t_address";
+        });
+
+        composition.Model.Should().BeSameAs(Host);
+        composition.Findings.Select(finding => (finding.Code, finding.Target, finding.Detail)).Should().Equal(
+            (BuildCodes.DynamicIdTaken, "t_address", null),
+            (BuildCodes.DynamicTypeUnresolved, Kpi, "t_address"));
+    }
+
+    [Fact]
+    public void An_id_the_set_names_twice_describes_neither_entry()
+    {
+        var types = Full.TrimEnd().TrimEnd('}') + """, "t_kpiStop": { "properties": [] } }""";
+        var composition = Compose(types);
+
+        composition.Model.Should().BeSameAs(Host);
+        composition.Findings.Select(finding => (finding.Code, finding.Target)).Should().Equal(
+            (BuildCodes.DynamicIdTaken, "t_kpiStop"),
+            (BuildCodes.DynamicTypeUnresolved, Kpi));
+    }
+
+    [Fact]
+    public void An_entry_says_which_of_the_two_it_is_as_its_id_does()
+    {
+        Changed(types => types[Kpi]!.AsObject().Remove("entity")).Findings
+            .Should().ContainSingle().Which.Code.Should().Be(BuildCodes.DynamicIdInvalid);
+        Changed(types => types[Kpi]!["entity"] = false).Findings
+            .Should().ContainSingle().Which.Code.Should().Be(BuildCodes.DynamicIdInvalid);
+        Changed(types => types[Kpi]!["entity"] = "yes").Findings
+            .Should().ContainSingle().Which.Code.Should().Be(BuildCodes.DynamicIdInvalid);
+
+        var structural = Changed(types => types["t_kpiStop"]!["entity"] = true);
+
+        structural.Model.Should().BeSameAs(Host);
+        structural.Findings.Select(finding => (finding.Code, finding.Target)).Should().Equal(
+            (BuildCodes.DynamicIdInvalid, "t_kpiStop"),
+            (BuildCodes.DynamicTypeUnresolved, Kpi));
+    }
+
+    [Fact]
+    public void An_entry_that_is_no_object_or_has_no_property_list_is_left_out()
+    {
+        Changed(types => types[Kpi] = "entity").Findings.Should().ContainSingle().Which.Code.Should().Be(BuildCodes.DynamicMemberInvalid);
+        Changed(types => types[Kpi]!.AsObject().Remove("properties")).Findings.Select(finding => finding.Code).Should().Contain(BuildCodes.DynamicMemberInvalid);
+        Changed(types => types[Kpi]!["properties"] = new JsonObject()).Findings.Select(finding => finding.Code).Should().Contain(BuildCodes.DynamicMemberInvalid);
+        Changed(types => types[Kpi]!["properties"]!.AsArray().Add("name")).Findings.Should().ContainSingle().Which.Code.Should().Be(BuildCodes.DynamicMemberInvalid);
+    }
+
+    [Theory]
+    [InlineData("Trips")]
+    [InlineData("1trips")]
+    [InlineData("trips.total")]
+    [InlineData("trips-total")]
+    [InlineData("_trips")]
+    [InlineData("")]
+    [InlineData(null)]
+    public void A_member_without_a_wire_name_leaves_the_entity_out(string? name)
+    {
+        var composition = Changed(types => Property(types, Kpi, "trips")["name"] = name);
+
+        composition.Model.Should().BeSameAs(Host);
+        composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding => finding.Code == BuildCodes.DynamicMemberInvalid && finding.Target == Kpi);
+    }
+
+    [Fact]
+    public void Two_members_of_one_name_leave_the_entity_out()
+    {
+        var composition = Changed(types => types[Kpi]!["properties"]!.AsArray().Add(NewProperty("trips").With(property => property["storageName"] = "trips2")));
+
+        composition.Model.Should().BeSameAs(Host);
+        composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding => finding.Code == BuildCodes.DynamicMemberInvalid && finding.Target == $"{Kpi}#trips");
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("a.b")]
+    [InlineData("$trips")]
+    [InlineData("trips*")]
+    [InlineData("trips#1")]
+    public void A_member_says_where_it_is_stored_in_one_element_name(string? storageName)
+    {
+        var composition = Changed(types => Property(types, Kpi, "trips")["storageName"] = storageName);
+
+        composition.Model.Should().BeSameAs(Host);
+        composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding => finding.Code == BuildCodes.DynamicMemberInvalid && finding.Target == $"{Kpi}#trips");
+    }
+
+    [Fact]
+    public void A_storage_name_that_is_no_text_or_is_taken_leaves_the_entity_out()
+    {
+        Changed(types => Property(types, Kpi, "trips")["storageName"] = 7).Findings
+            .Should().ContainSingle().Which.Code.Should().Be(BuildCodes.DynamicMemberInvalid);
+
+        var taken = Changed(types => Property(types, Kpi, "trips")["storageName"] = "revenue");
+
+        taken.Model.Should().BeSameAs(Host);
+        taken.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding => finding.Code == BuildCodes.DynamicMemberInvalid && finding.Target == $"{Kpi}#revenue" && finding.Detail == "revenue");
+    }
+
+    [Fact]
+    public void A_member_says_whether_it_can_be_null()
+    {
+        Changed(types => Property(types, Kpi, "trips").Remove("nullable")).Findings
+            .Should().ContainSingle().Which.Should().Match<BuildFinding>(finding => finding.Code == BuildCodes.DynamicMemberInvalid && finding.Target == $"{Kpi}#trips");
+        Changed(types => Property(types, Kpi, "trips")["nullable"] = "no").Findings
+            .Should().ContainSingle().Which.Code.Should().Be(BuildCodes.DynamicMemberInvalid);
+    }
+
+    [Theory]
+    [InlineData("int")]
+    [InlineData("double")]
+    [InlineData("date")]
+    [InlineData("timeSpan")]
+    [InlineData("enum")]
+    [InlineData("binary")]
+    [InlineData("dictionary")]
+    [InlineData("String")]
+    [InlineData("number")]
+    [InlineData(null)]
+    public void A_kind_outside_the_subset_leaves_the_entity_out(string? kind)
+    {
+        var composition = Changed(types => Property(types, Kpi, "trips")["kind"] = kind);
+
+        composition.Model.Should().BeSameAs(Host);
+        composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding =>
+            finding.Code == BuildCodes.DynamicKindUnsupported && finding.Target == $"{Kpi}#trips" && finding.Detail == kind);
+    }
+
+    [Theory]
+    [InlineData("""{ "kind": "array", "of": { "kind": "string" } }""", BuildCodes.DynamicFeatureUnsupported)]
+    [InlineData("""{ "kind": "array" }""", BuildCodes.DynamicKindUnsupported)]
+    [InlineData("""{ "kind": "int" }""", BuildCodes.DynamicKindUnsupported)]
+    [InlineData("""{ "kind": "object" }""", BuildCodes.DynamicTypeUnresolved)]
+    [InlineData("""{ "kind": "string", "type": "#/types/t_kpiStop" }""", BuildCodes.DynamicMemberInvalid)]
+    [InlineData("""{ "kind": "string", "nullable": true }""", BuildCodes.DynamicFeatureUnsupported)]
+    [InlineData("""{ "kind": "string", "storedAs": "codePoint" }""", BuildCodes.DynamicFeatureUnsupported)]
+    public void The_elements_of_an_array_are_a_scalar_an_object_or_unknown_and_say_no_more_than_their_shape(string of, string code)
+    {
+        var composition = Changed(types => Property(types, Kpi, "tags")["of"] = JsonNode.Parse(of));
+
+        composition.Model.Should().BeSameAs(Host);
+        composition.Findings.Select(finding => (finding.Code, finding.Target)).Should().Contain((code, $"{Kpi}#tags"));
+    }
+
+    [Fact]
+    public void A_shape_carries_only_what_its_kind_has()
+    {
+        Changed(types => Property(types, Kpi, "tags").Remove("of")).Findings
+            .Should().ContainSingle().Which.Code.Should().Be(BuildCodes.DynamicMemberInvalid);
+        Changed(types => Property(types, Kpi, "trips")["of"] = new JsonObject { ["kind"] = "long" }).Findings
+            .Should().ContainSingle().Which.Code.Should().Be(BuildCodes.DynamicMemberInvalid);
+        Changed(types => Property(types, Kpi, "trips")["type"] = "#/types/t_kpiStop").Findings
+            .Should().ContainSingle().Which.Code.Should().Be(BuildCodes.DynamicMemberInvalid);
+        Changed(types => Property(types, Kpi, "raw")["type"] = "#/types/t_kpiStop").Findings
+            .Should().ContainSingle().Which.Code.Should().Be(BuildCodes.DynamicMemberInvalid);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("#/types/probe.order")]
+    [InlineData("#/types/probe.kpi_daily")]
+    [InlineData("#/definitions/t_kpiStop")]
+    public void An_object_points_at_a_structural_type(string? pointer)
+    {
+        var composition = Changed(types => Property(types, Kpi, "route")["type"] = pointer);
+
+        composition.Model.Should().BeSameAs(Host);
+        composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding => finding.Code == BuildCodes.DynamicTypeUnresolved && finding.Target == $"{Kpi}#route");
+    }
+
+    [Theory]
+    [InlineData("#/types/t_missing", "t_missing", "a type the set does not have")]
+    [InlineData("#/types/t_address", "t_address", "a type of the host's pool is not one of the set")]
+    public void An_object_points_at_a_type_of_its_own_set(string pointer, string type, string because)
+    {
+        var composition = Changed(types => Property(types, Kpi, "route")["type"] = pointer);
+
+        composition.Model.Should().BeSameAs(Host, because);
+        composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding =>
+            finding.Code == BuildCodes.DynamicTypeUnresolved && finding.Target == Kpi && finding.Detail == type);
+    }
+
+    [Fact]
+    public void A_type_that_holds_itself_leaves_out_the_entity_that_holds_it()
+    {
+        var direct = Changed(types => types["t_kpiStop"]!["properties"]!.AsArray().Add(
+            new JsonObject { ["name"] = "next", ["storageName"] = "next", ["kind"] = "object", ["type"] = "#/types/t_kpiStop", ["nullable"] = true }));
+
+        direct.Model.Should().BeSameAs(Host);
+        direct.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding => finding.Code == BuildCodes.DynamicTypeUnresolved && finding.Target == Kpi);
+
+        var around = Changed(types => types["t_kpiStop"]!["properties"]!.AsArray().Add(
+            new JsonObject { ["name"] = "routes", ["storageName"] = "routes", ["kind"] = "array", ["of"] = new JsonObject { ["kind"] = "object", ["type"] = "#/types/t_kpiRoute" }, ["nullable"] = true }));
+
+        around.Model.Should().BeSameAs(Host);
+        around.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding => finding.Code == BuildCodes.DynamicTypeUnresolved && finding.Target == Kpi);
+    }
+
+    [Fact]
+    public void A_type_held_twice_without_holding_itself_is_sound()
+    {
+        // t_kpiStop is held by the entity and by t_kpiRoute, which the entity holds too: a diamond, no cycle.
+        var composition = Compose(Full);
+
+        composition.Findings.Should().BeEmpty();
+        composition.Model.Entities[Kpi].Path("route.first")!.Shape.Type.Should().BeSameAs(composition.Model.Entities[Kpi].Path("stops")!.Shape.Leaf.Type);
+    }
+
+    [Theory]
+    [InlineData("remove")]
+    [InlineData("string")]
+    [InlineData("storage")]
+    [InlineData("nullable")]
+    [InlineData("stated")]
+    public void The_key_is_the_member_id_a_guid_that_is_never_null_stored_under_the_document_key(string how)
+    {
+        var composition = Changed(types =>
+        {
+            var id = Property(types, Kpi, "id");
+
+            switch (how)
+            {
+                case "remove":
+                    types[Kpi]!["properties"]!.AsArray().Remove(id);
+                    break;
+                case "string":
+                    id["kind"] = "string";
+                    break;
+                case "storage":
+                    id["storageName"] = "Id";
+                    break;
+                case "nullable":
+                    id["nullable"] = true;
+                    break;
+                default:
+                    types[Kpi]!["key"] = new JsonArray("day");
+                    break;
+            }
+        });
+
+        composition.Model.Should().BeSameAs(Host);
+        composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding => finding.Code == BuildCodes.DynamicEntityKeyInvalid && finding.Target == Kpi);
+    }
+
+    [Theory]
+    [InlineData("remove")]
+    [InlineData("string")]
+    [InlineData("nullable")]
+    public void The_rows_are_scoped_by_the_member_organizationId_a_guid_that_is_never_null(string how)
+    {
+        var composition = Changed(types =>
+        {
+            var scope = Property(types, Kpi, "organizationId");
+
+            switch (how)
+            {
+                case "remove":
+                    types[Kpi]!["properties"]!.AsArray().Remove(scope);
+                    break;
+                case "string":
+                    scope["kind"] = "string";
+                    break;
+                default:
+                    scope["nullable"] = true;
+                    break;
+            }
+        });
+
+        composition.Model.Should().BeSameAs(Host);
+        composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding => finding.Code == BuildCodes.DynamicEntityScopeInvalid && finding.Target == Kpi);
+    }
+
+    [Theory]
+    [InlineData("aliases", """["probe.kpi_old"]""")]
+    [InlineData("aliases", "\"probe.kpi_old\"")]
+    [InlineData("extendable", "true")]
+    [InlineData("queryable", "false")]
+    [InlineData("notFilterable", """["name"]""")]
+    [InlineData("notSortable", """["name"]""")]
+    [InlineData("items", """[{ "path": "stops", "aliases": [] }]""")]
+    [InlineData("display", "\"day\"")]
+    [InlineData("operations", """{ "get": { "method": "GET", "route": "/Kpi/{id}" } }""")]
+    [InlineData("kind", "\"enum\"")]
+    [InlineData("values", """[{ "name": "A", "value": 0 }]""")]
+    [InlineData("flags", "false")]
+    [InlineData("discriminator", """{ "element": "_t", "form": "scalar" }""")]
+    [InlineData("variants", """[{ "name": "Other", "type": "#/types/t_kpiStop" }]""")]
+    [InlineData("baseVariant", "\"Kpi\"")]
+    [InlineData("clrName", "\"Kpi\"")]
+    [InlineData("collection", "\"users\"")]
+    public void An_entity_entry_says_nothing_the_subset_does_not_have(string member, string value)
+    {
+        var composition = Changed(types => types[Kpi]![member] = JsonNode.Parse(value));
+
+        composition.Model.Should().BeSameAs(Host);
+        composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding =>
+            finding.Code == BuildCodes.DynamicFeatureUnsupported && finding.Target == Kpi && finding.Detail == member);
+    }
+
+    [Fact]
+    public void An_entity_without_a_display_member_states_none()
+    {
+        var composition = Changed(types =>
+        {
+            types[Kpi]!["properties"]!.AsArray().Remove(Property(types, Kpi, "name"));
+            types[Kpi]!["display"] = "name";
+        });
+
+        composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding => finding.Code == BuildCodes.DynamicFeatureUnsupported && finding.Detail == "display");
+
+        var without = Changed(types => types[Kpi]!["properties"]!.AsArray().Remove(Property(types, Kpi, "name")));
+
+        without.Findings.Should().BeEmpty();
+        without.Model.Entities[Kpi].Display.Should().BeNull();
+        without.Types.Should().NotContain("\"display\"");
+    }
+
+    [Theory]
+    [InlineData("displayName", "\"Stop\"")]
+    [InlineData("key", """["id"]""")]
+    [InlineData("aliases", "[]")]
+    public void A_structural_entry_carries_a_description_and_its_properties_only(string member, string value)
+    {
+        var composition = Changed(types => types["t_kpiStop"]![member] = JsonNode.Parse(value));
+
+        composition.Model.Should().BeSameAs(Host);
+        composition.Findings.Select(finding => (finding.Code, finding.Target, finding.Detail)).Should().Equal(
+            (BuildCodes.DynamicFeatureUnsupported, "t_kpiStop", member),
+            (BuildCodes.DynamicTypeUnresolved, Kpi, "t_kpiRoute"));
+    }
+
+    [Theory]
+    [InlineData("value", """{ "kind": "string" }""")]
+    [InlineData("snapshotOf", "\"probe.customer\"")]
+    [InlineData("references", """{ "entity": "probe.customer", "field": "id", "joinable": true, "inferred": false }""")]
+    [InlineData("referenceCases", """[{ "targets": [{ "entity": "probe.customer" }] }]""")]
+    [InlineData("values", """[{ "value": "a" }]""")]
+    [InlineData("onlyFor", """["Other"]""")]
+    [InlineData("stored", "false")]
+    [InlineData("stored", "true")]
+    [InlineData("storedAs", "\"document\"")]
+    [InlineData("relation", """{ "name": "vehicle" }""")]
+    [InlineData("byVariant", """{ "Other": "a" }""")]
+    [InlineData("required", "true")]
+    public void A_property_says_nothing_the_subset_does_not_have(string member, string value)
+    {
+        var composition = Changed(types => Property(types, Kpi, "vehicleId")[member] = JsonNode.Parse(value));
+
+        composition.Model.Should().BeSameAs(Host);
+        composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding =>
+            finding.Code == BuildCodes.DynamicFeatureUnsupported && finding.Target == $"{Kpi}#vehicleId" && finding.Detail == member);
+    }
+
+    [Theory]
+    [InlineData("displayName", "7")]
+    [InlineData("description", "[]")]
+    [InlineData("constraints", "\"short\"")]
+    [InlineData("constraints", """{ "maxLength": "80" }""")]
+    [InlineData("constraints", """{ "maxLength": -1 }""")]
+    [InlineData("constraints", """{ "min": 0 }""")]
+    [InlineData("deprecated", "true")]
+    [InlineData("deprecated", """{ "since": 2 }""")]
+    public void What_a_property_says_beside_its_shape_has_the_formats_types(string member, string value)
+    {
+        var composition = Changed(types => Property(types, Kpi, "name")[member] = JsonNode.Parse(value));
+
+        composition.Model.Should().BeSameAs(Host);
+        composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding =>
+            finding.Code == BuildCodes.DynamicMemberInvalid && finding.Target == $"{Kpi}#name");
+    }
+
+    [Fact]
+    public void A_longest_length_is_a_strings_and_the_two_objects_are_closed()
+    {
+        Changed(types => Property(types, Kpi, "trips")["constraints"] = new JsonObject { ["maxLength"] = 3 }).Findings
+            .Should().ContainSingle().Which.Code.Should().Be(BuildCodes.DynamicMemberInvalid);
+        Changed(types => Property(types, Kpi, "trips")["constraints"] = new JsonObject { ["min"] = "0", ["max"] = "99", ["step"] = "1" }).Findings
+            .Should().ContainSingle().Which.Should().Match<BuildFinding>(finding => finding.Code == BuildCodes.DynamicFeatureUnsupported && finding.Detail == "step");
+        Changed(types => Property(types, Kpi, "trips")["deprecated"] = new JsonObject { ["until"] = "2027" }).Findings
+            .Should().ContainSingle().Which.Should().Match<BuildFinding>(finding => finding.Code == BuildCodes.DynamicFeatureUnsupported && finding.Detail == "until");
+
+        var bounds = Changed(types =>
+        {
+            Property(types, Kpi, "trips")["constraints"] = new JsonObject { ["max"] = "99", ["min"] = "0" };
+            Property(types, Kpi, "trips")["deprecated"] = new JsonObject();
+            Property(types, Kpi, "closed")["constraints"] = new JsonObject();
+        });
+
+        bounds.Findings.Should().BeEmpty();
+        bounds.Model.Entities[Kpi].Path("trips")!.Member.Constraints.Should().Be(new ConstraintsDef { Min = "0", Max = "99" });
+        bounds.Model.Entities[Kpi].Path("trips")!.Member.Deprecated.Should().Be(new DeprecationDef());
+        bounds.Model.Entities[Kpi].Path("closed")!.Member.Constraints.Should().BeNull();
+        bounds.Types.Should().Contain("""{"name":"trips","storageName":"trips","kind":"long","nullable":true,"constraints":{"min":"0","max":"99"},"deprecated":{}}""");
+    }
+
+    [Fact]
+    public void A_member_written_twice_leaves_the_entry_out()
+    {
+        var types = Full.Replace("\"entity\": true,", "\"entity\": true, \"entity\": true,", StringComparison.Ordinal);
+        var composition = Compose(types);
+
+        composition.Model.Should().BeSameAs(Host);
+        composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding => finding.Code == BuildCodes.DynamicMemberInvalid && finding.Detail == "entity");
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("  ")]
+    [InlineData("system.users")]
+    [InlineData("kpi$daily")]
+    public void An_entity_without_a_collection_mongo_takes_is_left_out(string? collection)
+    {
+        var storage = new Dictionary<string, EntityStorage>(StringComparer.Ordinal);
+
+        if (collection is not null)
+            storage[Kpi] = new EntityStorage(collection);
+
+        var composition = Compose(Full, storage);
+
+        composition.Model.Should().BeSameAs(Host);
+        composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding => finding.Code == BuildCodes.DynamicEntityStorageMissing && finding.Target == Kpi);
+    }
+
+    [Fact]
+    public void An_entity_may_name_its_database()
+    {
+        var named = Compose(Full, new Dictionary<string, EntityStorage> { [Kpi] = new("kpi", "analytics") });
+
+        named.Model.Entities[Kpi].Database.Should().Be("analytics");
+
+        Compose(Full, new Dictionary<string, EntityStorage> { [Kpi] = new("kpi", "") }).Findings
+            .Should().ContainSingle().Which.Code.Should().Be(BuildCodes.DynamicEntityStorageMissing);
+        Compose(Full, new Dictionary<string, EntityStorage> { [Kpi] = new("kpi", "a.b") }).Findings
+            .Should().ContainSingle().Which.Code.Should().Be(BuildCodes.DynamicEntityStorageMissing);
+    }
+
+    [Fact]
+    public void One_entity_that_breaks_a_rule_is_left_out_and_the_rest_of_the_set_stays()
+    {
+        var composition = Changed(
+            types =>
+            {
+                types["probe.kpi_broken"] = types[Kpi]!.DeepClone();
+                types["probe.kpi_other"] = types[Kpi]!.DeepClone();
+                Property(types, "probe.kpi_broken", "trips")["kind"] = "int";
+            },
+            Storage(Kpi, "probe.kpi_broken", "probe.kpi_other"));
+
+        composition.Entities.Should().Equal(Kpi, "probe.kpi_other");
+        composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding =>
+            finding.Code == BuildCodes.DynamicKindUnsupported && finding.Target == "probe.kpi_broken#trips");
+        composition.Model.Entities.Should().NotContainKey("probe.kpi_broken");
+        composition.Types.Should().NotContain("kpi_broken");
+    }
+
+    [Fact]
+    public void A_type_that_breaks_a_rule_takes_out_the_entities_that_reach_it_and_no_other()
+    {
+        var composition = Changed(
+            types =>
+            {
+                types["probe.kpi_flat"] = new JsonObject
+                {
+                    ["entity"] = true,
+                    ["properties"] = new JsonArray(
+                        new JsonObject { ["name"] = "id", ["storageName"] = "_id", ["kind"] = "guid", ["nullable"] = false },
+                        new JsonObject { ["name"] = "organizationId", ["storageName"] = "org", ["kind"] = "guid", ["nullable"] = false }),
+                };
+
+                // The entity reaches the stop directly and through the route.
+                Property(types, "t_kpiStop", "city").Remove("storageName");
+            },
+            Storage(Kpi, "probe.kpi_flat"));
+
+        composition.Entities.Should().Equal("probe.kpi_flat");
+        composition.Findings.Select(finding => (finding.Code, finding.Target, finding.Detail)).Should().Equal(
+            (BuildCodes.DynamicMemberInvalid, "t_kpiStop#city", null),
+            (BuildCodes.DynamicTypeUnresolved, Kpi, "t_kpiRoute"));
+        composition.Model.Entities["probe.kpi_flat"].Path("organizationId")!.Storage.Should().Be("org");
+        composition.Model.TypePool.Should().NotContainKey("t_kpiRoute").And.NotContainKey("t_kpiStop");
+        composition.Types.Should().Be(
+            """{"probe.kpi_flat":{"entity":true,"aliases":[],"key":["id"],"extendable":false,"queryable":true,"notFilterable":[],"notSortable":[],"items":[],"properties":[{"name":"id","kind":"guid","nullable":false},{"name":"organizationId","storageName":"org","kind":"guid","nullable":false}]}}""");
+    }
+
+    [Fact]
+    public void A_structural_type_no_accepted_entity_reaches_is_not_published()
+    {
+        var composition = Changed(types => types["t_orphan"] = new JsonObject { ["properties"] = new JsonArray(NewProperty("a")) });
+
+        composition.Findings.Should().BeEmpty();
+        composition.Model.TypePool.Should().NotContainKey("t_orphan");
+        composition.Types.Should().Be(Compose(Full).Types);
+    }
+
+    [Fact]
+    public void The_entities_past_the_limit_are_left_out_in_the_order_of_their_ids()
+    {
+        var composition = DynamicEntityComposer.Compose(
+            Host,
+            Set(
+                JsonNode.Parse(Full)!.AsObject().With(types =>
+                {
+                    types["probe.kpi_a"] = types[Kpi]!.DeepClone();
+                    types["probe.kpi_z"] = types[Kpi]!.DeepClone();
+                    types["probe.kpi_0"] = "broken";
+                }),
+                Storage(Kpi, "probe.kpi_a", "probe.kpi_z")),
+            Options with { MaxEntities = 2 });
+
+        composition.Entities.Should().Equal("probe.kpi_a", Kpi);
+        composition.Findings.Select(finding => (finding.Code, finding.Target, finding.Detail)).Should().Equal(
+            (BuildCodes.DynamicMemberInvalid, "probe.kpi_0", null),
+            (BuildCodes.DynamicLimitExceeded, "probe.kpi_z", "entities"));
+    }
+
+    [Fact]
+    public void An_entity_with_more_paths_than_a_dynamic_entity_has_is_left_out_with_the_types_only_it_reached()
+    {
+        var composition = DynamicEntityComposer.Compose(
+            Host,
+            Set(
+                JsonNode.Parse(Full)!.AsObject().With(types => types["probe.kpi_flat"] = new JsonObject
+                {
+                    ["entity"] = true,
+                    ["properties"] = new JsonArray(
+                        new JsonObject { ["name"] = "id", ["storageName"] = "_id", ["kind"] = "guid", ["nullable"] = false },
+                        new JsonObject { ["name"] = "organizationId", ["storageName"] = "org", ["kind"] = "guid", ["nullable"] = false }),
+                }),
+                Storage(Kpi, "probe.kpi_flat")),
+            Options with { MaxPaths = 20 });
+
+        composition.Entities.Should().Equal("probe.kpi_flat");
+        composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding =>
+            finding.Code == BuildCodes.DynamicLimitExceeded && finding.Target == Kpi && finding.Detail == "paths");
+        composition.Model.TypePool.Keys.Should().Equal(Host.TypePool.Keys.Append("probe.kpi_flat").Order(StringComparer.Ordinal));
+        composition.Types.Should().StartWith("{\"probe.kpi_flat\":").And.NotContain("t_kpi");
+
+        DynamicEntityComposer.Compose(Host, Set(Full), Options with { MaxPaths = 21 }).Findings.Should().BeEmpty("the entity has 21 paths");
+    }
+
+    [Theory]
+    [InlineData("Probe")]
+    [InlineData("data-analytics")]
+    [InlineData("probe.kpi")]
+    [InlineData("")]
+    public void A_namespace_that_is_no_id_segment_is_the_hosts_mistake(string @namespace)
+    {
+        var compose = () => DynamicEntityComposer.Compose(Host, Set(Full), new DynamicEntityOptions { Namespace = @namespace });
+
+        compose.Should().Throw<ArgumentException>();
+    }
+
+    [Fact]
+    public void A_limit_below_one_is_the_hosts_mistake()
+    {
+        var entities = () => DynamicEntityComposer.Compose(Host, Set(Full), Options with { MaxEntities = 0 });
+        var paths = () => DynamicEntityComposer.Compose(Host, Set(Full), Options with { MaxPaths = 0 });
+
+        entities.Should().Throw<ArgumentException>();
+        paths.Should().Throw<ArgumentException>();
+    }
+
+    [Fact]
+    public void A_host_without_entities_of_its_own_takes_dynamic_ones()
+    {
+        var empty = DocumentModelBuilder.Build("""{"schemaVersion":"1.1","types":{}}""");
+        var composition = DynamicEntityComposer.Compose(empty, Set(Full), Options);
+
+        composition.Findings.Should().BeEmpty();
+        composition.Model.Entities.Keys.Should().Equal(Kpi);
+        composition.Model.TypePool.Keys.Should().Equal(Kpi, "t_kpiRoute", "t_kpiStop");
+    }
+
+    private static Dictionary<string, EntityStorage> Storage(params string[] ids) =>
+        ids.ToDictionary(id => id, id => new EntityStorage("analytics_ds_" + id.Replace('.', '_')), StringComparer.Ordinal);
+}
+
+/// <summary>A change to a JSON object written where the object is made.</summary>
+internal static class JsonObjectChanges
+{
+    public static JsonObject With(this JsonObject node, Action<JsonObject> change)
+    {
+        change(node);
+
+        return node;
+    }
+}

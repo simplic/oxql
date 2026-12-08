@@ -67,18 +67,7 @@ internal static class ModelAssembler
             pool[type.PoolId] = type;
 
         foreach (var entity in entities)
-        {
-            PathIndexer.Index(entity, findings);
-
-            entity.Key = entity.Paths.FirstOrDefault(path => path.Depth == 0 && path.Storage == WireNames.IdStorage);
-            entity.Display = DisplayOf(entity);
-
-            if (entity.Key is null)
-                findings.Add(new BuildFinding(
-                    BuildCodes.EntityKeyMissing,
-                    entity.Id,
-                    "No root member is stored under '_id', so the entity has no key."));
-        }
+            Index(entity, findings);
 
         var retired = RetiredIds(entityIndex, retiredByCurrent, findings);
 
@@ -101,6 +90,53 @@ internal static class ModelAssembler
             pool,
             findings,
             Fingerprint(entityIndex.Values, pool.Values));
+    }
+
+    /// <summary>What one entity is described by once its type graph stands: its path index, its key and its display path.</summary>
+    public static void Index(EntityDef entity, List<BuildFinding> findings)
+    {
+        PathIndexer.Index(entity, findings);
+
+        entity.Key = entity.Paths.FirstOrDefault(path => path.Depth == 0 && path.Storage == WireNames.IdStorage);
+        entity.Display = DisplayOf(entity);
+
+        if (entity.Key is null)
+            findings.Add(new BuildFinding(
+                BuildCodes.EntityKeyMissing,
+                entity.Id,
+                "No root member is stored under '_id', so the entity has no key."));
+    }
+
+    /// <summary>
+    /// A model of <paramref name="model"/>'s entities and pool and the given ones, which are indexed
+    /// already and carry no reference. The model handed in is read and never written: the new one
+    /// holds its entities and types by reference, in tables of its own.
+    /// </summary>
+    public static EntityModel Extend(EntityModel model, IReadOnlyList<EntityDef> entities, IReadOnlyList<TypeDef> types)
+    {
+        var entityIndex = new SortedDictionary<string, EntityDef>(StringComparer.Ordinal);
+
+        foreach (var (id, entity) in model.Entities)
+            entityIndex[id] = entity;
+
+        var pool = new SortedDictionary<string, TypeDef>(StringComparer.Ordinal);
+
+        foreach (var (id, type) in model.TypePool)
+            pool[id] = type;
+
+        var added = new SortedDictionary<string, EntityDef>(StringComparer.Ordinal);
+        var addedTypes = new SortedDictionary<string, TypeDef>(StringComparer.Ordinal);
+
+        foreach (var entity in entities)
+            entityIndex[entity.Id] = added[entity.Id] = entity;
+
+        foreach (var type in types)
+            pool[type.PoolId] = addedTypes[type.PoolId] = type;
+
+        // What was added, on top of the fingerprint the model has: equal models still have equal fingerprints.
+        var fingerprint = Hash(model.Fingerprint + "\n" + Canonical(added.Values, addedTypes.Values));
+
+        return new EntityModel(entityIndex, model.RetiredIds, pool, model.Findings, fingerprint);
     }
 
     /// <summary>The first display candidate the entity has as a root string member, or null.</summary>
@@ -379,7 +415,14 @@ internal static class ModelAssembler
     /// type's variants and discriminator are appended only where present, so a model without them keeps the fingerprint it had before
     /// they existed. Descriptions stay out.
     /// </summary>
-    private static string Fingerprint(IEnumerable<EntityDef> entities, IEnumerable<TypeDef> pool)
+    private static string Fingerprint(IEnumerable<EntityDef> entities, IEnumerable<TypeDef> pool) =>
+        Hash(Canonical(entities, pool));
+
+    private static string Hash(string text) =>
+        "sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+
+    /// <summary>The lines the fingerprint is taken over: what a model says, recomputed from the model as it stands.</summary>
+    public static string Canonical(IEnumerable<EntityDef> entities, IEnumerable<TypeDef> pool)
     {
         var text = new StringBuilder();
 
@@ -427,6 +470,6 @@ internal static class ModelAssembler
                 text.Append("enum\t").Append(value.Name).Append('\t').Append(value.Value.ToString(CultureInfo.InvariantCulture)).Append('\t').Append(value.Active).Append('\n');
         }
 
-        return "sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text.ToString())));
+        return text.ToString();
     }
 }

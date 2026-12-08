@@ -15,4 +15,8 @@
     <PackageReference Include="MongoDB.Bson" Version="3.9.0" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="OxQL.Tests" />
+  </ItemGroup>
+
 </Project>

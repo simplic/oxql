@@ -64,7 +64,7 @@ internal sealed class TimedAggregateRunner(IAggregateRunner inner, IEntityModelP
         ArgumentNullException.ThrowIfNull(context);
 
         if (context.Access is { } access)
-            stages = await AccessFilter.ApplyAsync(access, models.Model, entity, stages, cancellationToken).ConfigureAwait(false);
+            stages = await AccessFilter.ApplyAsync(access, context.Dynamic?.Model ?? models.Model, entity, stages, cancellationToken).ConfigureAwait(false);
 
         var timing = context.Timing;
 

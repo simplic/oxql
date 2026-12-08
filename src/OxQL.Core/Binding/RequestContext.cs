@@ -21,6 +21,14 @@ public sealed record RequestContext
     /// </summary>
     public Engine.IEntityAccessPolicy? Access { get; init; }
 
+    /// <summary>
+    /// The host's model with what was accepted of the organisation's dynamic entities
+    /// (<see cref="OxQL.Model.Dynamic.IDynamicEntitySource"/>); null where the organisation has none, the
+    /// host defines none or the request is a contract 1 one, and the request then binds against the
+    /// host's own model. The host's query service sets it.
+    /// </summary>
+    public OxQL.Model.Dynamic.DynamicEntityComposition? Dynamic { get; init; }
+
     /// <summary>The engine options in force.</summary>
     public required OxQLOptions Options { get; init; }
 

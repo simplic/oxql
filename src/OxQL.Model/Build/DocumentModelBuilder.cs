@@ -30,13 +30,20 @@ public sealed record DocumentModelOptions
 /// <summary>Where an entity is stored.</summary>
 public sealed record EntityStorage(string Collection, string? Database = null);
 
+/// <summary>What a <c>types</c> object describes before it is assembled into a model.</summary>
+internal sealed record DocumentTypes(
+    IReadOnlyList<EntityDef> Entities,
+    IReadOnlyDictionary<string, TypeDef> Pool,
+    IReadOnlyList<BuildFinding> Findings);
+
 /// <summary>
 /// Builds the model from an Ox Schema document (format 1.x). Storage names follow the
 /// document's rule: <c>storageName</c> where published, otherwise the wire name with its first
 /// letter upper-cased and <c>id</c> as <c>_id</c> at every depth. Representations are the
 /// defaults the services store each kind in, unless the document says otherwise (<c>storedAs</c>); a
 /// member it marks <c>stored: false</c> is not stored. Tests, tooling and the Studio use it; a host
-/// uses <see cref="ClrModelBuilder"/>.
+/// uses <see cref="ClrModelBuilder"/> for the entities it declares in code, and its dynamic entities
+/// are read through this reader, in the subset <see cref="Dynamic.DynamicEntityComposer"/> admits.
 /// </summary>
 public sealed class DocumentModelBuilder
 {
@@ -100,6 +107,28 @@ public sealed class DocumentModelBuilder
         if (!document.TryGetProperty("types", out var types) || types.ValueKind != JsonValueKind.Object)
             throw new InvalidDataException("The schema document has no 'types' member.");
 
+        var entities = ReadPool(types, out var retired);
+
+        return ModelAssembler.Finish(entities, pool.Values, retired, references, findings);
+    }
+
+    /// <summary>
+    /// The entities and the pooled types of a bare <c>types</c> object, read as a document's are and
+    /// not assembled: no path is indexed and no reference resolved. What a host's dynamic entities
+    /// are read through (<see cref="Dynamic.DynamicEntityComposer"/>), which admits only entries without
+    /// references and aliases.
+    /// </summary>
+    internal static DocumentTypes ReadTypes(JsonElement types, DocumentModelOptions options)
+    {
+        var builder = new DocumentModelBuilder(options);
+        var entities = builder.ReadPool(types, out _);
+
+        return new DocumentTypes(entities, builder.pool, builder.findings);
+    }
+
+    /// <summary>The pool of a <c>types</c> object and its entities, in the object's order.</summary>
+    private List<EntityDef> ReadPool(JsonElement types, out Dictionary<string, IReadOnlyList<string>> retired)
+    {
         // Two phases, so a pointer resolves before the entry it points at is filled.
         foreach (var entry in types.EnumerateObject())
             pool[entry.Name] = CreateEntry(entry.Name, entry.Value);
@@ -112,7 +141,8 @@ public sealed class DocumentModelBuilder
             }
 
         var entities = new List<EntityDef>();
-        var retired = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+
+        retired = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
 
         foreach (var entry in types.EnumerateObject())
         {
@@ -143,7 +173,7 @@ public sealed class DocumentModelBuilder
                     .ToList();
         }
 
-        return ModelAssembler.Finish(entities, pool.Values, retired, references, findings);
+        return entities;
     }
 
     private static TypeDef CreateEntry(string id, JsonElement entry)

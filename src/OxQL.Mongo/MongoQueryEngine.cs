@@ -106,6 +106,12 @@ public sealed partial class MongoQueryEngine : IQueryEngine, IEngineFeatures
     /// <inheritdoc/>
     public bool RemoteResolve => remoteClient;
 
+    /// <summary>
+    /// The model a request binds against: the host's own, or the one composed with the dynamic
+    /// entities of the request's organisation (<see cref="RequestContext.Dynamic"/>).
+    /// </summary>
+    private EntityModel ModelOf(RequestContext context) => context.Dynamic?.Model ?? models.Model;
+
     /// <inheritdoc/>
     public async Task<QueryOutcome> ExecuteAsync(QueryRequest request, RequestContext context, CancellationToken cancellationToken = default)
     {
@@ -125,7 +131,7 @@ public sealed partial class MongoQueryEngine : IQueryEngine, IEngineFeatures
             context = context with { MaxTimeMs = context.MaxTimeMs is { } left and > 0 ? Math.Min(left, asked) : asked };
 
         var binds = QueryTiming.Now;
-        var binding = await new Binder(models.Model, cursors).BindAsync(request, context, cancellationToken);
+        var binding = await new Binder(ModelOf(context), cursors).BindAsync(request, context, cancellationToken);
 
         timing.Bind(binds);
 

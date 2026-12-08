@@ -27,6 +27,13 @@ means is in
 }
 ```
 
+- `entityType` is an entity of the host's model or, on a host that has them, one of the caller's
+  organisation's **dynamic entities**: an entity defined at runtime, under the same namespace. It is
+  queried like any other; what it cannot do in this version is join (it declares no reference, so a
+  `lookup` or `resolve` that would reach or leave it is `LOOKUP_NOT_DECLARED` or
+  `RESOLVE_NOT_DECLARED`), and its members have the kinds `string long decimal bool dateTime guid
+  object array unknown`. An id another organisation defined is `UNKNOWN_ENTITY`, as is every dynamic
+  entity under contract 1. See the README, *Dynamic entities*.
 - A request carries `entityType`, `variables`, `filter`, `pipeline`, `strict`, `onMissing`, `timing` and `maxTimeMs`. Any other top-level member
   is `UNKNOWN_REQUEST_MEMBER` under contract 2. `maxTimeMs` is a ceiling on this request's time in
   milliseconds, under the host's (`Execution:MaxTimeMs`) and, in a batch, under what the batch

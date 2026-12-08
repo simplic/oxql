@@ -40,7 +40,12 @@ public sealed class OxQLQueryService : IOxQLQueryService
     private readonly IEntityModelProvider models;
     private readonly IAddonDefinitionSource addons;
     private readonly IEntityAccessPolicy? access;
+    private readonly Model.Dynamic.IDynamicEntitySource? dynamicSource;
+    private readonly Dynamic.DynamicEntityModels? dynamicModels;
     private readonly IHttpContextAccessor? httpContextAccessor;
+
+    /// <summary>The model the request's queries were bound against, once one was: the host's own, or the one of the caller's organisation.</summary>
+    private volatile Model.EntityModel? bound;
     private readonly ILogger compatLog;
     private readonly ILogger faultLog;
 
@@ -58,9 +63,13 @@ public sealed class OxQLQueryService : IOxQLQueryService
         ILoggerFactory? loggerFactory = null,
         // LEGACY(compat.v1): remove with src/OxQL.AspNetCore/Legacy.
         Legacy.LegacyRoute? legacy = null,
-        IEntityAccessPolicy? access = null)
+        IEntityAccessPolicy? access = null,
+        Model.Dynamic.IDynamicEntitySource? dynamicSource = null,
+        Dynamic.DynamicEntityModels? dynamicModels = null)
     {
         this.access = access;
+        this.dynamicSource = dynamicSource;
+        this.dynamicModels = dynamicModels;
         this.legacy = legacy;
         this.engine = engine ?? throw new ArgumentNullException(nameof(engine));
         this.scope = scope ?? throw new ArgumentNullException(nameof(scope));
@@ -135,7 +144,7 @@ public sealed class OxQLQueryService : IOxQLQueryService
         try
         {
             if (!string.IsNullOrWhiteSpace(entity))
-                model = models.Model;
+                model = bound ?? models.Model;
         }
         catch (Exception)
         {
@@ -513,13 +522,25 @@ public sealed class OxQLQueryService : IOxQLQueryService
     public async ValueTask<RequestContext> ContextAsync(int? maxTimeMs, bool internalCall, CancellationToken cancellationToken)
     {
         var httpContext = httpContextAccessor?.HttpContext;
+        var organisation = await scope.OrganisationAsync(httpContext, cancellationToken);
+        var contract = ContractOf(httpContext);
+
+        // The organisation's dynamic entities are part of the model its contract 2 requests bind against.
+        // Contract 1 was written before there were any and does not see them.
+        var dynamic = contract != 1 && organisation is { } scoped && dynamicSource is not null && dynamicModels is not null
+            ? await dynamicModels.ForAsync(dynamicSource, scoped, cancellationToken)
+            : null;
+
+        if (dynamic is not null)
+            bound = dynamic.Model;
 
         return new RequestContext
         {
-            Organisation = await scope.OrganisationAsync(httpContext, cancellationToken),
-            Contract = ContractOf(httpContext),
+            Organisation = organisation,
+            Contract = contract,
             AddonSource = addons,
             Access = access,
+            Dynamic = dynamic,
             Options = options,
             UserId = scope.UserId(httpContext),
             // The scope provider may read the correlation off a caller's header; every log line reads it from here.

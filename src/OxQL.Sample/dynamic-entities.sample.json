@@ -1,0 +1,29 @@
+{
+  "*": {
+    "types": {
+      "vehicle.kpi_daily": {
+        "displayName": "Daily KPI",
+        "entity": true,
+        "properties": [
+          { "name": "id", "storageName": "_id", "kind": "guid", "nullable": false },
+          { "name": "organizationId", "storageName": "OrganizationId", "kind": "guid", "nullable": false },
+          { "name": "day", "storageName": "day", "kind": "dateTime", "nullable": false },
+          { "name": "vehicleId", "storageName": "vehicleId", "kind": "guid", "nullable": true },
+          { "name": "trips", "storageName": "trips", "kind": "long", "nullable": true },
+          { "name": "distanceKm", "storageName": "distanceKm", "kind": "decimal", "nullable": true },
+          { "name": "route", "storageName": "route", "kind": "object", "type": "#/types/t_kpiRoute", "nullable": true },
+          { "name": "tags", "storageName": "tags", "kind": "array", "of": { "kind": "string" }, "nullable": true }
+        ]
+      },
+      "t_kpiRoute": {
+        "properties": [
+          { "name": "from", "storageName": "from", "kind": "string", "nullable": true },
+          { "name": "to", "storageName": "to", "kind": "string", "nullable": true }
+        ]
+      }
+    },
+    "storage": {
+      "vehicle.kpi_daily": "kpi_daily"
+    }
+  }
+}

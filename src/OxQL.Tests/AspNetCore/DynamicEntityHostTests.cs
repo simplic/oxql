@@ -54,6 +54,12 @@ internal sealed class ProbeDynamicSource : IDynamicEntitySource
     /// <summary>What reading a set throws, when it is to fail.</summary>
     public Exception? Fail { get; set; }
 
+    /// <summary>What happens to the source between the question for the key and the read that follows it: run when a read begins.</summary>
+    public Action? Reading { get; set; }
+
+    /// <summary>How long every question for a cache key takes.</summary>
+    public TimeSpan KeyTakes { get; set; }
+
     /// <summary>What a read waits for before it answers, when it is to be held.</summary>
     public Task? Hold { get; set; }
 
@@ -98,6 +104,9 @@ internal sealed class ProbeDynamicSource : IDynamicEntitySource
     {
         Interlocked.Increment(ref Keys);
 
+        if (KeyTakes > TimeSpan.Zero)
+            await Task.Delay(KeyTakes, cancellationToken);
+
         if (HoldKey is { } hold)
             await hold.WaitAsync(Deaf ? CancellationToken.None : cancellationToken);
 
@@ -111,6 +120,7 @@ internal sealed class ProbeDynamicSource : IDynamicEntitySource
     public async ValueTask<DynamicEntitySet> ReadAsync(Guid organisation, CancellationToken cancellationToken)
     {
         Interlocked.Increment(ref Reads);
+        Reading?.Invoke();
 
         if ((HoldFor.GetValueOrDefault(organisation) ?? Hold) is { } hold)
             await hold.WaitAsync(Deaf ? CancellationToken.None : cancellationToken);
@@ -118,8 +128,11 @@ internal sealed class ProbeDynamicSource : IDynamicEntitySource
         if (Fail is { } failure)
             throw failure;
 
+        // An organisation whose set went between the key and the read has an empty one, as a host's store answers.
         lock (gate)
-            return sets[organisation].Set;
+            return sets.TryGetValue(organisation, out var defined)
+                ? defined.Set
+                : new DynamicEntitySet(JsonSerializer.Deserialize<JsonElement>("{}"), new Dictionary<string, EntityStorage>());
     }
 
     /// <summary>The Sample host with this source registered as its dynamic entities under the namespace <c>probe</c>.</summary>
@@ -325,7 +338,7 @@ public class DynamicEntityHostTests
         (await client.PostAsync(Query, SampleHost.Json(byNote))).StatusCode.Should().Be(HttpStatusCode.BadRequest, "the entity has no such member yet");
 
         source.Reads.Should().Be(1);
-        source.Keys.Should().Be(3, "the cache key is asked on every request");
+        source.Keys.Should().Be(4, "the cache key is asked on every request, and once more after the one read");
 
         // The organisation adds a member: its source names another cache key from then on.
         source.Define(BindHost.Organisation, "v2", ProbeDynamicSource.KpiTypes.Replace(
@@ -362,26 +375,32 @@ public class DynamicEntityHostTests
         results[0]!["items"]!.AsArray().Should().ContainSingle().Which!["trips"]!.ToJsonString().Should().Be("4");
         results[1]!["items"]!.AsArray().Should().ContainSingle();
         results[2]!["errors"]![0]!["code"]!.GetValue<string>().Should().Be(Codes.UnknownEntity);
-        source.Keys.Should().Be(1, "a batch asks for the cache key once, not once a query");
+        source.Keys.Should().Be(2, "a batch asks for the cache key once, not once a query, and the read it made asks once more");
         source.Reads.Should().Be(1);
     }
 
     /// <summary>
-    /// A source whose set changes between any two questions for its cache key: every question names
-    /// another key, and only the set read under the first has the member <c>note</c>.
+    /// A source whose set changes between any two requests: every question a request asks for the cache
+    /// key names another key, and only the set read under the first has the member <c>note</c>. A set
+    /// stays as it is while it is read: the question that follows a read names the key it was read under.
     /// </summary>
     private sealed class ChangingSource : IDynamicEntitySource
     {
+        /// <summary>How often a request asked for the key; the question the engine asks after a read is not counted.</summary>
         public int Keys;
 
+        private int read;
+
         public ValueTask<string?> CacheKeyAsync(Guid organisation, CancellationToken cancellationToken) =>
-            ValueTask.FromResult<string?>("v" + Interlocked.Increment(ref Keys));
+            ValueTask.FromResult<string?>("v" + (Interlocked.Exchange(ref read, 0) == 1 ? Volatile.Read(ref Keys) : Interlocked.Increment(ref Keys)));
 
         public ValueTask<DynamicEntitySet> ReadAsync(Guid organisation, CancellationToken cancellationToken)
         {
             var types = Volatile.Read(ref Keys) == 1
                 ? ProbeDynamicSource.KpiTypes.Replace("""{ "name": "day",""", """{ "name": "note", "storageName": "note", "kind": "string", "nullable": true }, { "name": "day",""", StringComparison.Ordinal)
                 : ProbeDynamicSource.KpiTypes;
+
+            Volatile.Write(ref read, 1);
 
             return ValueTask.FromResult(new DynamicEntitySet(
                 JsonSerializer.Deserialize<JsonElement>(types),
@@ -442,6 +461,53 @@ public class DynamicEntityHostTests
 
         results.Should().HaveCount(3).And.OnlyContain(result => result!["items"] != null);
         source.Keys.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task A_query_of_a_batch_is_given_what_is_left_of_the_batchs_deadline_once_the_source_has_answered()
+    {
+        // Every question for the key takes 300 ms. The batch's first query waits for the key, the set and the key again
+        // before it has a context: some 600 ms of the batch's five seconds are gone before the engine is asked.
+        var source = new ProbeDynamicSource { KeyTakes = TimeSpan.FromMilliseconds(300) }.Define(BindHost.Organisation, "v1");
+        using var host = source.Host();
+
+        host.Runner.PageRows = [KpiRow()];
+
+        var body = await Read(await host.Client().PostAsync("/OxQL/batch", SampleHost.Json($$"""{ "maxTimeMs": 5000, "queries": [{{Kpis}}, {{Customers}}] }""")));
+
+        body["results"]!.AsArray().Should().HaveCount(2).And.OnlyContain(result => result!["items"] != null, body.ToJsonString());
+        source.Keys.Should().Be(2, "the batch asks once, and the composition once more after its read");
+
+        var given = host.Runner.Calls.Select(call => call.Options.MaxTimeMs).ToList();
+
+        given.Should().HaveCount(2);
+        given.Should().OnlyContain(allowance => allowance > 0 && allowance <= 5000 - 550, "the engine is given what is left after the wait for the source, not what was left before it");
+        given[1].Should().BeLessThanOrEqualTo(given[0], "one deadline for the batch");
+    }
+
+    [Fact]
+    public async Task A_batch_whose_deadline_passed_while_the_source_was_waited_for_leaves_its_queries_nothing_and_the_read_is_kept()
+    {
+        var source = new ProbeDynamicSource { KeyTakes = TimeSpan.FromMilliseconds(200) }.Define(BindHost.Organisation, "v1");
+        using var host = source.Host();
+        var client = host.Client();
+
+        host.Runner.PageRows = [KpiRow()];
+
+        // The host is up before the batch, so the batch's 150 ms are the source's to use up and not the start's.
+        (await client.PostAsync(Query, SampleHost.Json(Customers.Replace("probe.customer", "probe.nothing", StringComparison.Ordinal)))).StatusCode.Should().Be(HttpStatusCode.BadRequest);
+
+        var keys = source.Keys;
+        var reads = source.Reads;
+
+        var body = await Read(await client.PostAsync("/OxQL/batch", SampleHost.Json($$"""{ "maxTimeMs": 150, "queries": [{{Kpis}}, {{Customers}}] }""")));
+
+        // A query with nothing left is given one millisecond, as a query is that starts after its batch's deadline.
+        host.Runner.Calls.Select(call => call.Options.MaxTimeMs).Should().Equal([1, 1], body.ToJsonString());
+
+        // The read is not the batch's to cut short: it ran under its own deadline, and what it composed serves the next request.
+        (source.Reads - reads).Should().Be(0, "the request before the batch read the set");
+        (source.Keys - keys).Should().Be(1);
     }
 
     [Fact]
@@ -668,7 +734,7 @@ public class DynamicEntityHostTests
         source.FailKey = null;
 
         (await client.PostAsync(Query, SampleHost.Json(Kpis))).StatusCode.Should().Be(HttpStatusCode.OK);
-        source.Keys.Should().Be(2);
+        source.Keys.Should().Be(3, "the question that failed, the next request's, and the one after its read");
         source.Reads.Should().Be(1);
     }
 
@@ -1022,6 +1088,201 @@ public class DynamicEntityModelsTests
         source.Reads.Should().Be(2);
     }
 
+    private static readonly string WithNote = ProbeDynamicSource.KpiTypes.Replace(
+        """{ "name": "day",""",
+        """{ "name": "note", "storageName": "note", "kind": "string", "nullable": true }, { "name": "day",""",
+        StringComparison.Ordinal);
+
+    private static bool HasNote(DynamicEntityComposition? composition) => composition!.Model.Entities[ProbeDynamicSource.Kpi].Path("note") is not null;
+
+    [Fact]
+    public async Task The_key_is_asked_once_more_after_a_read_and_not_on_every_request()
+    {
+        var source = new ProbeDynamicSource().Define(First, "v1");
+        var models = Models();
+
+        await models.ForAsync(source, First, default);
+
+        source.Keys.Should().Be(2, "once by the request, once after the read");
+        source.Reads.Should().Be(1);
+
+        await models.ForAsync(source, First, default);
+        await models.ForAsync(source, First, default);
+
+        source.Keys.Should().Be(4, "a request that finds the key it has a composition for asks once");
+        source.Reads.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task A_set_that_changes_between_the_key_and_the_read_is_not_kept_under_the_key_it_was_not_read_for()
+    {
+        // A request finds the key 'a'; before it reads, a structure is added (key 'b'), so the read answers b's set.
+        var source = new ProbeDynamicSource().Define(First, "a");
+        var changes = 0;
+
+        source.Reading = () =>
+        {
+            if (Interlocked.Increment(ref changes) == 1)
+                source.Define(First, "b", WithNote);
+        };
+
+        var models = Models();
+        var first = await models.ForAsync(source, First, default);
+
+        HasNote(first).Should().BeTrue("the request is answered with the set as the source had it");
+        source.Reads.Should().Be(2, "the key was another one after the read, so the set was read again under that one");
+        source.Keys.Should().Be(3);
+
+        // Kept under 'b': a request that finds 'b' reads nothing.
+        (await models.ForAsync(source, First, default)).Should().BeSameAs(first);
+        source.Reads.Should().Be(2);
+
+        // The structure is deleted again and the source names 'a' as it did before. What was read under 'a' the
+        // first time was b's set: kept under 'a', it would be answered now.
+        source.Define(First, "a");
+
+        var again = await models.ForAsync(source, First, default);
+
+        HasNote(again).Should().BeFalse("the key 'a' names the set without the member, whatever was read while it was first named");
+        again!.Revision.Should().Be(ProbeDynamicSource.RevisionOf());
+        source.Reads.Should().Be(3);
+    }
+
+    [Fact]
+    public async Task The_requests_that_waited_for_a_read_whose_key_moved_on_are_answered_once_with_what_the_second_read_found()
+    {
+        var first = new TaskCompletionSource();
+        var second = new TaskCompletionSource();
+        var rereading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var source = new ProbeDynamicSource { Hold = first.Task }.Define(First, "a");
+        var reads = 0;
+
+        // The second read of the organisation is held as well, so requests can arrive while it runs.
+        source.Reading = () =>
+        {
+            if (Interlocked.Increment(ref reads) == 2)
+            {
+                source.Hold = second.Task;
+                rereading.SetResult();
+            }
+        };
+
+        var models = Models(cached: 1);
+
+        // One request reads and nine wait for it, all under 'a'. While the read runs a structure is added: the read answers b's set.
+        var early = Enumerable.Range(0, 10).Select(_ => models.ForAsync(source, First, default).AsTask()).ToList();
+
+        source.Define(First, "b", WithNote);
+        first.SetResult();
+        await rereading.Task.WaitAsync(TimeSpan.FromSeconds(30));
+
+        // The key moved on to 'b' and the set is read again. Requests that find 'b' wait for that read and start none.
+        var late = Enumerable.Range(0, 5).Select(_ => models.ForAsync(source, First, default).AsTask()).ToList();
+
+        // Another organisation is read meanwhile: the read in flight keeps its place in a cache of one.
+        source.HoldFor[Second] = Task.CompletedTask;
+        source.Define(Second, "v1");
+        (await models.ForAsync(source, Second, default)).Should().NotBeNull();
+
+        early.Concat(late).Should().OnlyContain(task => !task.IsCompleted);
+        second.SetResult();
+
+        var compositions = await Task.WhenAll(early.Concat(late));
+
+        compositions.Should().HaveCount(15).And.OnlyContain(composition => ReferenceEquals(composition, compositions[0]) && HasNote(composition));
+        source.Reads.Should().Be(3, "two for the organisation whose key moved on, one for the other");
+
+        // Kept under 'b', the key the source named before and after the second read.
+        (await models.ForAsync(source, First, default)).Should().BeSameAs(compositions[0]);
+        source.Reads.Should().Be(3);
+    }
+
+    [Fact]
+    public async Task A_set_that_changes_during_every_read_is_answered_as_read_last_and_not_kept()
+    {
+        var source = new ProbeDynamicSource().Define(First, "k0");
+        var changes = 0;
+
+        // Every read finds the source changed since the key was named: the set is the one with the member from the third change on.
+        source.Reading = () =>
+        {
+            var change = Interlocked.Increment(ref changes);
+
+            source.Define(First, $"k{change}", change >= 3 ? WithNote : ProbeDynamicSource.KpiTypes);
+        };
+
+        var models = Models();
+        var first = await models.ForAsync(source, First, default);
+
+        source.Reads.Should().Be(DynamicEntityModels.ReadAttempts).And.Be(3);
+        source.Keys.Should().Be(4, "once by the request and once after each read");
+        HasNote(first).Should().BeTrue("the request is answered with the set as it was read last");
+
+        // Nothing was kept, under any of the keys: the next request reads again, although the key is the one named last.
+        source.Reading = null;
+
+        var next = await models.ForAsync(source, First, default);
+
+        next.Should().NotBeSameAs(first);
+        source.Reads.Should().Be(4);
+
+        // That read found the key before and after it: it is kept.
+        (await models.ForAsync(source, First, default)).Should().BeSameAs(next);
+        source.Reads.Should().Be(4);
+    }
+
+    [Fact]
+    public async Task A_set_that_is_gone_after_the_read_answers_the_request_and_the_ones_that_waited_that_there_is_none()
+    {
+        var release = new TaskCompletionSource();
+        var source = new ProbeDynamicSource { Hold = release.Task }.Define(First, "v1");
+
+        source.Reading = () => source.Remove(First);
+
+        var models = Models();
+        var asking = Enumerable.Range(0, 6).Select(_ => models.ForAsync(source, First, default).AsTask()).ToList();
+
+        release.SetResult();
+
+        (await Task.WhenAll(asking)).Should().OnlyContain(composition => composition == null);
+        source.Reads.Should().Be(1);
+
+        // Nothing is kept: the organisation defines a set again, under the key it had, and it is read.
+        source.Reading = null;
+        source.Hold = null;
+        source.Define(First, "v1");
+
+        (await models.ForAsync(source, First, default)).Should().NotBeNull();
+        source.Reads.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task A_source_that_fails_when_it_is_asked_for_the_key_after_the_read_fails_the_request_and_the_ones_that_waited()
+    {
+        var release = new TaskCompletionSource();
+        var failure = new InvalidDataException("down");
+        var source = new ProbeDynamicSource { Hold = release.Task }.Define(First, "v1");
+
+        source.Reading = () => source.FailKey = failure;
+
+        var models = Models();
+        var asking = Enumerable.Range(0, 6).Select(_ => models.ForAsync(source, First, default).AsTask()).ToList();
+
+        release.SetResult();
+
+        foreach (var asked in asking)
+            (await ((Func<Task>)(() => asked)).Should().ThrowAsync<InvalidDataException>()).Which.Should().BeSameAs(failure);
+
+        source.Reads.Should().Be(1);
+
+        // Nothing is kept of it.
+        source.Reading = null;
+        source.FailKey = null;
+
+        (await models.ForAsync(source, First, default)).Should().NotBeNull();
+        source.Reads.Should().Be(2);
+    }
+
     [Fact]
     public async Task Requests_that_ask_at_the_same_time_read_the_set_once()
     {
@@ -1167,7 +1428,7 @@ public class DynamicEntityModelsTests
         source.FailKey = null;
 
         (await models.ForAsync(source, First, default)).Should().NotBeNull();
-        source.Keys.Should().Be(2);
+        source.Keys.Should().Be(3, "the question that failed, the next request's, and the one after its read");
         source.Reads.Should().Be(1);
     }
 

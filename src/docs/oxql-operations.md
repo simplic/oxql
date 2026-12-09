@@ -377,7 +377,12 @@ ProblemDetails for a caller without the header). An entry is either a success bo
 or a refusal envelope (it has `type`); an entry carries no status of its own, so a caller derives
 it from `type` with the table above. Queries of a public batch run one after another on the host;
 `maxTimeMs` bounds the whole batch: it is one deadline, and each query runs under what is left of it
-when it starts (never above the host's own ceiling), so the batch ends within it. The queries of an
+when the engine starts on it (never above the host's own ceiling), so the batch ends within it.
+What is left is taken once the query has its context: the host's scope and, on a host with dynamic
+entities, the organisation's set, which the batch's first query may wait for. That wait is not cut
+short by the batch (a read of the set serves every request of the organisation and ends by
+`Dynamic:ReadTimeoutMs`); a query that finds nothing left is given one millisecond and times out
+as a query does. The queries of an
 internal batch (a caller's keyed fetch, and the ones a host sends itself for its own targets) run
 side by side, `Execution:BatchConcurrency` at once, under the same one deadline and answered in the
 order asked. A member the batch does not have (a batch-level `strict`, say) is a 400

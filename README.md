@@ -214,8 +214,26 @@ The host implements `IDynamicEntitySource` (`OxQL.Model.Dynamic`):
 
 | member | when it is called | what it answers |
 |---|---|---|
-| `CacheKeyAsync(organisation, ct)` | once on every contract 2 request of an organisation (a batch is one request) | a text that changes whenever the organisation's set does (a version or a time of last change the host keeps beside the definitions), or `null` when the organisation defines nothing. It is asked every time, so it must be cheap |
-| `ReadAsync(organisation, ct)` | when the key is not the one the host last composed for that organisation | `DynamicEntitySet(Types, Storage)`: the entries as the `types` object of a schema document, and per entity id where its rows are stored (`EntityStorage(collection, database?)`) |
+| `CacheKeyAsync(organisation, ct)` | once on every contract 2 request of an organisation (a batch is one request), and once more after every read of the set | a text that changes whenever the organisation's set does, or `null` when the organisation defines nothing. **Equal keys mean equal sets** (below). It is asked every time, so it must be cheap |
+| `ReadAsync(organisation, ct)` | when the key is not the one the host last composed for that organisation | `DynamicEntitySet(Types, Storage)` as the set is when it is read: the entries as the `types` object of a schema document, and per entity id where its rows are stored (`EntityStorage(collection, database?)`) |
+
+**What a key has to be.** The engine keeps what it composed under the key and uses it again
+whenever the source names that key, also after it named others in between. So a key names one set:
+a version or a time of last change that is never reused, or a digest of everything `ReadAsync`
+answers (the storage included), which comes back when a change is undone and then names the set it
+named before. A count of definitions, a time of coarse resolution or a hash of a part of the set is
+no key: two sets would share it.
+
+The key and the set are two answers, and the set may change between them. The engine therefore
+asks for the key again after a read and keeps the composition only under a key the source named
+before the read and after it. Where the key is another one after the read, the set is read again
+under that one, three times at most; a set that changed during every read is answered as it was
+read last, to the request and to the ones that waited for it, and is not kept, so the next request
+reads again. A key that is `null` after a read answers them that the organisation has no dynamic
+entity. That is one more question for the key per composition, not per request. (What the engine
+cannot tell apart is a set that changed and changed back while one read ran and whose read answered
+the state in between; a source whose `ReadAsync` reads the set in one consistent view does not
+have that case.)
 
 **The model of a request.** The engine composes the host's own model with what it accepts of the
 organisation's set (`DynamicEntityComposer.Compose`) and binds the request against the result. The
@@ -228,8 +246,11 @@ is never dropped, so a host is above that number for as long as more reads run a
 keeps), and requests that arrive together read a set once.
 
 What the source throws is answered as 500 `INTERNAL_ERROR`, and so is a source that does not
-answer within `Dynamic:ReadTimeoutMs`, for the key and for the set each (the token it is handed
-ends then, and a source that does not honour it is left behind all the same). The requests that
+answer within `Dynamic:ReadTimeoutMs`, for every question for the key and every read of the set on
+its own (the token it is handed ends then, and a source that does not honour it is left behind all
+the same). A batch's `maxTimeMs` does not cut a read short: the read serves every request of the
+organisation and has this deadline of its own, and a query of the batch runs under what is left of
+the batch's time once the source has answered. The requests that
 waited for a read that failed fail with it, at once: nobody reads again for them. Nothing is kept
 of a failure, so the next request reads again. Only a read whose own caller gave up is taken over
 by a request that waited for it.
@@ -287,6 +308,13 @@ the subset is closed: a member of the format that is not named here leaves the e
   of their ids, one that is left out for another reason takes no place, and the ones past the limit
   are left out. `Dynamic:MaxPaths` paths per entity, none deeper than 32 segments: reading an entity
   stops at the limit, so one that is left out for its paths has cost the host no more than that.
+  The two also bound the work of one composition, since an entity that is left out takes no place
+  and a set may hold any number of them: the paths read for every entity, accepted or left out,
+  count against `2 × MaxEntities × MaxPaths` (400 000 by default, `DynamicEntityComposer.WorkOf`),
+  and once that many are read the entities that follow in the order of the ids are left out unread
+  (`dynamic-limit-exceeded`, detail `work`), whatever they are. A set within the two limits never
+  reaches it: its accepted entities take at most half, which leaves room for `MaxEntities` entities
+  that are each read to the limit and left out.
 - **Not in this version.** References (so no `lookup` and no `resolve` reaches or leaves a dynamic
   entity: `LOOKUP_NOT_DECLARED`, `RESOLVE_NOT_DECLARED`), aliases and retired ids, addon bags, item
   collections, enums, dictionaries, variants, and the kinds `int`, `double`, `timeSpan` and
@@ -318,7 +346,7 @@ model, a namespace, a prefix and limits handed in: `DynamicEntityOptions`, where
 | `dynamic-id-invalid` | an id is neither an entity id under the host's namespace nor `t_<name>`, the entry's `entity` marker does not fit its id, or the id cannot be read as text (the finding then names the namespace) |
 | `dynamic-entity-prefix-missing` | an entity id is under the host's namespace and its name does not start with the host's prefix, or is the prefix and nothing more (detail: the prefix). It is the entry's only finding: an id without the prefix is judged no further |
 | `dynamic-id-taken` | an id is one of the host's own model (an entity, a retired id, a pool type), or the set names it twice. With the prefix no entity id of a host that started is one of its own; the rule stays for a pool type, for a set that names an id twice, and for a model handed to the composer directly |
-| `dynamic-limit-exceeded` | more accepted entities than `MaxEntities` (detail `entities`), or an entity with more paths than `MaxPaths` or a path deeper than 32 segments (detail `paths`) |
+| `dynamic-limit-exceeded` | more accepted entities than `MaxEntities` (detail `entities`), an entity with more paths than `MaxPaths` or a path deeper than 32 segments (detail `paths`), or an entity that follows, in the order of the ids, entities for which `2 × MaxEntities × MaxPaths` paths were read already (detail `work`; it is left out unread) |
 | `dynamic-entity-storage-missing` | no collection for the entity, or a name MongoDB does not take |
 | `dynamic-entity-key-invalid` | the key is not `id`, a guid that is never null, stored under `_id` |
 | `dynamic-entity-scope-invalid` | no `organizationId` that is a guid and never null |
@@ -394,8 +422,8 @@ Where each limit is enforced, and how it reaches calls between services, is in
 | `Cache:AddonDefinitionTtlSeconds` | 30 | a host's addon definition cache |
 | `Cache:HealthProbeTtlSeconds` | 10 | how long `/oxql/health` reuses the last reachability measurement |
 | `Cache:OwnerUnavailableTtlSeconds` | 5 | how long an owner that did not answer (no connection, no answer within its call budget, HTTP 404 on the internal query route) is not called again: its aliases are `null` at once instead of after the call budget, with the code and `params.reason` of the call that failed (`RESOLVE_UNREACHABLE`, or `RESOLVE_TIMEOUT` after a timeout) and `params.remembered`; `0` remembers nothing |
-| `Dynamic:MaxEntities` / `MaxPaths` / `CachedOrganisations` | 200 / 1 000 / 256 | on a host with dynamic entities: the entities of one organisation that are accepted / the paths one of them may have (what is past either is left out with a build finding) / the organisations whose composed model the host keeps, the ones used last (one whose set is being read is never dropped) |
-| `Dynamic:ReadTimeoutMs` | 10 000 | how long the host's `IDynamicEntitySource` may take to answer, for the cache key and for the set each; past it the request, and every request waiting for the same read, is 500 `INTERNAL_ERROR`. 0 or less: no deadline |
+| `Dynamic:MaxEntities` / `MaxPaths` / `CachedOrganisations` | 200 / 1 000 / 256 | on a host with dynamic entities: the entities of one organisation that are accepted / the paths one of them may have (what is past either is left out with a build finding; one composition reads at most `2 × MaxEntities × MaxPaths` paths over all the entities of a set, the ones it leaves out included) / the organisations whose composed model the host keeps, the ones used last (one whose set is being read is never dropped) |
+| `Dynamic:ReadTimeoutMs` | 10 000 | how long the host's `IDynamicEntitySource` may take to answer, for every question for the cache key and every read of the set on its own (one composition asks for the key again after each read and reads at most three times); past it the request, and every request waiting for the same read, is 500 `INTERNAL_ERROR`. 0 or less: no deadline |
 | `Cursor:SigningKey` | — | required; the host does not start without it; cursors are HMAC-signed with a key derived from it |
 | `Startup:StrictRemoteReferences` | unset | whether a declared remote reference into a service the host has no `InternalHosts` entry for stops the host from starting: `true` in every environment, `false` in none (the error line per service and health's `configured: false` stay); unset, it stops in `Development`, `Local` and under continuous integration |
 

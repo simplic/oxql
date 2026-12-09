@@ -621,7 +621,8 @@ public class HostTests
         results[1]!["type"]!.GetValue<string>().Should().Be("validation_error");
         results[1]!["errors"]![0]!["code"]!.GetValue<string>().Should().Be(Codes.UnknownPath);
         results[2]!["errors"]![0]!["code"]!.GetValue<string>().Should().Be(Codes.UnknownEntity);
-        host.Runner.Calls.Should().ContainSingle().Which.Options.MaxTimeMs.Should().Be(250, "the batch ceiling caps every aggregate");
+        // What is left of the batch's 250 ms when the query has its context: the ceiling, less what building the context took.
+        host.Runner.Calls.Should().ContainSingle().Which.Options.MaxTimeMs.Should().BeInRange(1, 250, "the batch ceiling caps every aggregate");
     }
 
     [Fact]

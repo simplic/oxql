@@ -1244,7 +1244,7 @@ POST /oxql/batch
 
 A batch that is accepted answers HTTP 200 with `{ "results": [ … ] }` in order; each entry is a
 full success body or a refusal envelope. `maxTimeMs` bounds the whole batch: the queries run one
-after another, each under what is left, never above the host's ceiling. The batch itself is
+after another, each under what is left when the engine starts on it, never above the host's ceiling. The batch itself is
 refused whole, with 400: more than `MaxBatchQueries` queries (`BATCH_TOO_LARGE`), a member other
 than `queries` and `maxTimeMs` under contract 2 (`UNKNOWN_REQUEST_MEMBER`; `strict` is each
 query's own), a body without a `queries` array (`INVALID_REQUEST_BODY`). An entry the host cannot

@@ -874,8 +874,9 @@ public static class BuildCodes
     public const string DynamicIdTaken = "dynamic-id-taken";
 
     /// <summary>
-    /// The set has more entities than an organisation may define (<c>Detail</c> is <c>entities</c>), or an
-    /// entity has more paths or deeper ones than a dynamic entity may (<c>paths</c>); the entity is left out.
+    /// The set has more entities than an organisation may define (<c>Detail</c> is <c>entities</c>), an
+    /// entity has more paths or deeper ones than a dynamic entity may (<c>paths</c>), or the entities
+    /// before it took the paths one composition reads at most (<c>work</c>); the entity is left out.
     /// </summary>
     public const string DynamicLimitExceeded = "dynamic-limit-exceeded";
 

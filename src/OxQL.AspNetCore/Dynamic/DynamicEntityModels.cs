@@ -19,6 +19,16 @@ namespace OxQL.AspNetCore.Dynamic;
 /// that asks and never kept.
 /// </para>
 /// <para>
+/// The key and the set are two answers of the source, and the set may change between them. So the
+/// key is asked again after every read, and a composition is kept only under a key the source named
+/// before the read and after it: the set that was read is then that key's (a source's keys are equal
+/// only for equal sets). Where the key is another one after the read, the set is read again under
+/// that one, <see cref="ReadAttempts"/> times at most; a set that changed during every one of them
+/// is answered as it was read last, to the request and the ones that waited, and nothing is kept, so
+/// the next request reads again. A key that is gone after a read answers them that the organisation
+/// has no dynamic entity.
+/// </para>
+/// <para>
 /// A read that fails, or that the source does not answer within <c>OxQL:Dynamic:ReadTimeoutMs</c>,
 /// fails the request that made it and every request that waited for it, and nothing is kept of it:
 /// the next request reads again. Only a read whose request was given up by its caller is taken over
@@ -36,6 +46,9 @@ public sealed class DynamicEntityModels
 {
     /// <summary>The most findings of one composition that are logged one by one.</summary>
     private const int LoggedFindings = 20;
+
+    /// <summary>How often one composition reads the set at most, while the source names another cache key after a read than before it.</summary>
+    internal const int ReadAttempts = 3;
 
     private readonly IEntityModelProvider models;
     private readonly DynamicEntityOptions composing;
@@ -171,8 +184,11 @@ public sealed class DynamicEntityModels
 
     /// <summary>
     /// The composition of the organisation's set as <paramref name="source"/> has it now, or null
-    /// when the organisation has no dynamic entity. What the source throws reaches the caller, and so
-    /// does a <see cref="TimeoutException"/> when it does not answer in time; nothing is kept of either.
+    /// when the organisation has no dynamic entity. The source is asked for the cache key once; a
+    /// request that finds another key than the one kept reads the set and asks for the key once more
+    /// after each read, to keep the set under a key that is its own. What the source throws reaches
+    /// the caller, and so does a <see cref="TimeoutException"/> when it does not answer in time;
+    /// nothing is kept of either.
     /// </summary>
     /// <exception cref="InvalidOperationException">The host's own entities are under another namespace, or one of them is named with the prefix.</exception>
     public async ValueTask<DynamicEntityComposition?> ForAsync(IDynamicEntitySource source, Guid organisation, CancellationToken cancellationToken)
@@ -223,14 +239,59 @@ public sealed class DynamicEntityModels
         }
     }
 
-    private async Task<DynamicEntityComposition> ComposeAsync(IDynamicEntitySource source, Guid organisation, Entry entry, CancellationToken cancellationToken)
+    private async Task<DynamicEntityComposition?> ComposeAsync(IDynamicEntitySource source, Guid organisation, Entry entry, CancellationToken cancellationToken)
     {
         try
         {
-            var set = await AnsweredAsync(token => source.ReadAsync(organisation, token), "with the set", cancellationToken).ConfigureAwait(false);
+            // The key the set is read under: the one the request found, then the one the source named after a read.
+            var under = entry.Key;
+            var reads = 0;
+            DynamicEntitySet set;
+            string? after;
+
+            while (true)
+            {
+                set = await AnsweredAsync(token => source.ReadAsync(organisation, token), "with the set", cancellationToken).ConfigureAwait(false);
+
+                // The set may have changed between the question for the key and the read: what was read is the
+                // set of the key only if the source still names that key.
+                after = await AnsweredAsync(token => source.CacheKeyAsync(organisation, token), "for the cache key", cancellationToken).ConfigureAwait(false);
+
+                if (after is null || after == under || ++reads == ReadAttempts)
+                    break;
+
+                under = after;
+
+                // A request that finds the new key waits for this read instead of starting one beside it.
+                lock (gate)
+                    if (entries.TryGetValue(organisation, out var held) && ReferenceEquals(held, entry))
+                        entry.Key = after;
+            }
+
+            if (after is null)
+            {
+                // The organisation's set went while it was read: it has no dynamic entity, and neither have the requests that waited.
+                Drop(organisation, entry);
+                entry.Composed.SetResult(null);
+
+                return null;
+            }
+
             var composition = DynamicEntityComposer.Compose(Own(), set, composing);
 
             Log(organisation, composition);
+
+            if (after != under)
+            {
+                // The set changed during every read. The requests are answered with it as it was read last, and it is
+                // kept under no key: it is the set of none the source named, and the next request reads again.
+                Drop(organisation, entry);
+                logger.LogInformation(
+                    "OxQL dynamic entities of organisation {OrganisationId}: the set changed during each of {Reads} reads, so it is answered as read last and not kept",
+                    organisation,
+                    ReadAttempts);
+            }
+
             entry.Composed.SetResult(composition);
 
             // The reads that were in flight kept their places; now that this one has ended, the cache is brought back to its size.
@@ -241,9 +302,7 @@ public sealed class DynamicEntityModels
         }
         catch (Exception exception)
         {
-            lock (gate)
-                if (entries.TryGetValue(organisation, out var kept) && ReferenceEquals(kept, entry))
-                    entries.Remove(organisation);
+            Drop(organisation, entry);
 
             if (exception is OperationCanceledException && cancellationToken.IsCancellationRequested)
             {
@@ -259,6 +318,14 @@ public sealed class DynamicEntityModels
 
             throw;
         }
+    }
+
+    /// <summary>Takes the entry out of the cache where it is still the organisation's: nothing of its read is kept.</summary>
+    private void Drop(Guid organisation, Entry entry)
+    {
+        lock (gate)
+            if (entries.TryGetValue(organisation, out var kept) && ReferenceEquals(kept, entry))
+                entries.Remove(organisation);
     }
 
     /// <summary>
@@ -344,12 +411,16 @@ public sealed class DynamicEntityModels
                 LogText.Of(finding.Message, 600));
     }
 
-    /// <summary>One organisation's composition under the cache key it was read for.</summary>
+    /// <summary>
+    /// One organisation's composition under the cache key it was read for. The key is read and written
+    /// under the gate: the request that reads the set moves it on when the source names another one after a read.
+    /// The composition is null when the set was gone after the read.
+    /// </summary>
     private sealed class Entry(string key)
     {
-        public string Key { get; } = key;
+        public string Key { get; set; } = key;
 
-        public TaskCompletionSource<DynamicEntityComposition> Composed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<DynamicEntityComposition?> Composed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public long Used { get; set; }
     }

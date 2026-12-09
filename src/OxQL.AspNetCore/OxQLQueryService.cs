@@ -90,14 +90,20 @@ public sealed class OxQLQueryService : IOxQLQueryService
         ExecuteAsync(request, maxTimeMs, internalCall: false, cancellationToken);
 
     private Task<QueryOutcome> ExecuteAsync(QueryRequest request, int? maxTimeMs, bool internalCall, CancellationToken cancellationToken) =>
-        ExecuteAsync(request, maxTimeMs, internalCall, null, null, OxQLMetrics.RouteQuery, cancellationToken);
+        ExecuteAsync(request, maxTimeMs, null, internalCall, null, null, OxQLMetrics.RouteQuery, cancellationToken);
 
-    private Task<QueryOutcome> ExecuteAsync(QueryRequest request, int? maxTimeMs, bool internalCall, RequestContext? shared, DynamicOfBatch? composed, string route, CancellationToken cancellationToken) =>
+    private Task<QueryOutcome> ExecuteAsync(QueryRequest request, int? maxTimeMs, DateTime? deadline, bool internalCall, RequestContext? shared, DynamicOfBatch? composed, string route, CancellationToken cancellationToken) =>
         Measured(
             route,
             request?.EntityType,
             outcome => (outcome as QueryOutcome.Refused)?.Refusal,
-            reached => Guarded(QueryOutcome.Of, () => RunAsync(request!, maxTimeMs, internalCall, shared, composed, reached, cancellationToken), cancellationToken));
+            reached => Guarded(QueryOutcome.Of, () => RunAsync(request!, maxTimeMs, deadline, internalCall, shared, composed, reached, cancellationToken), cancellationToken));
+
+    /// <summary>
+    /// What is left of a batch's deadline, in milliseconds: the time a query of the batch may take from
+    /// now on. At least one, so a query with nothing left times out as a query does.
+    /// </summary>
+    private static int Left(DateTime deadline) => Math.Max(1, (int)Math.Ceiling((deadline - DateTime.UtcNow).TotalMilliseconds));
 
     /// <summary>
     /// Runs one query and counts it on the engine's meter (<see cref="OxQLMetrics"/>): the contract it
@@ -154,7 +160,7 @@ public sealed class OxQLQueryService : IOxQLQueryService
         OxQLMetrics.Record(ContractOf(options, httpContextAccessor?.HttpContext), route, OxQLMetrics.EntityOf(model, entity), outcome, System.Diagnostics.Stopwatch.GetElapsedTime(started));
     }
 
-    private async Task<QueryOutcome> RunAsync(QueryRequest request, int? maxTimeMs, bool internalCall, RequestContext? shared, DynamicOfBatch? composed, System.Runtime.CompilerServices.StrongBox<bool> reached, CancellationToken cancellationToken)
+    private async Task<QueryOutcome> RunAsync(QueryRequest request, int? maxTimeMs, DateTime? deadline, bool internalCall, RequestContext? shared, DynamicOfBatch? composed, System.Runtime.CompilerServices.StrongBox<bool> reached, CancellationToken cancellationToken)
     {
         // A null query is a caller error, not a fault: the batch route can carry one
         // ({"queries":[null]}) and the body of the query route can be the literal `null`.
@@ -169,6 +175,13 @@ public sealed class OxQLQueryService : IOxQLQueryService
         // The queries of a batch that run side by side share the context their batch read once;
         // each is measured on its own, from when it starts.
         var context = shared is null ? await ContextAsync(maxTimeMs, internalCall, composed, cancellationToken) : shared with { MaxTimeMs = maxTimeMs, Timing = Measuring(httpContextAccessor?.HttpContext) };
+
+        // A query of a batch that builds its own context runs under what is left of the batch's deadline once
+        // the context is there: building it may wait for the host (its scope, its dynamic entity source), and the
+        // engine is not given the time that wait has used. The wait itself is not bounded by the batch: a read of
+        // the dynamic entities is shared by the organisation's requests and has a deadline of its own.
+        if (shared is null && deadline is { } until)
+            context = context with { MaxTimeMs = Left(until) };
 
         if (context.Contract == 1)
         {
@@ -278,7 +291,9 @@ public sealed class OxQLQueryService : IOxQLQueryService
         var results = await BatchRun.RunAsync(Enumerable.Range(0, batch.Queries.Count).ToList(), degree, async (index, token) =>
         {
             var query = batch.Queries[index];
-            var left = deadline is { } until ? Math.Max(1, (int)Math.Ceiling((until - DateTime.UtcNow).TotalMilliseconds)) : (int?)null;
+            // Side by side the context is there already, and this is the query's allowance; one after another the
+            // query builds a context first and takes what is left after that (RunAsync).
+            var left = deadline is { } until ? Left(until) : (int?)null;
             var entered = System.Diagnostics.Stopwatch.GetTimestamp();
             var outcome = query is null && unread is not null && unread.TryGetValue(index, out var wrong) ? QueryOutcome.Of(wrong)
                 : query is null && contract2 ? QueryOutcome.Of(NullEntry(index))
@@ -289,7 +304,7 @@ public sealed class OxQLQueryService : IOxQLQueryService
             if (outcome is QueryOutcome.Refused answered)
                 Count(OxQLMetrics.RouteBatch, query?.EntityType, OxQLMetrics.OutcomeOf(answered.Refusal), entered);
 
-            outcome ??= await ExecuteAsync(query!, left, internalCall, shared, composed, OxQLMetrics.RouteBatch, token).ConfigureAwait(false);
+            outcome ??= await ExecuteAsync(query!, left, deadline, internalCall, shared, composed, OxQLMetrics.RouteBatch, token).ConfigureAwait(false);
 
             if (outcome is QueryOutcome.Success { Result.Measured: { } timing })
                 measured.Enqueue(timing);

@@ -664,7 +664,11 @@ public sealed class DynamicOptions
     /// </summary>
     public int MaxEntities { get; set; } = 200;
 
-    /// <summary>The most paths one dynamic entity has; an entity with more is left out, and reading it stops there.</summary>
+    /// <summary>
+    /// The most paths one dynamic entity has; an entity with more is left out, and reading it stops there.
+    /// One composition reads at most <c>2 x MaxEntities x MaxPaths</c> paths over all the entities of a
+    /// set, the ones it leaves out included; the entities past that are left out unread.
+    /// </summary>
     public int MaxPaths { get; set; } = 1_000;
 
     /// <summary>

@@ -26,7 +26,13 @@ public sealed record DynamicEntityOptions
     /// </summary>
     public int MaxEntities { get; init; } = 200;
 
-    /// <summary>The most paths one dynamic entity has; an entity with more is left out, and reading it stops there.</summary>
+    /// <summary>
+    /// The most paths one dynamic entity has; an entity with more is left out, and reading it stops there.
+    /// With <see cref="MaxEntities"/> it also bounds the work of one composition: the paths read for
+    /// every entity, accepted or left out, count against <c>2 x MaxEntities x MaxPaths</c>
+    /// (<see cref="DynamicEntityComposer.WorkOf"/>), and once that many are read the entities that follow
+    /// in the order of the ids are left out unread. A set within the two limits is never cut by it.
+    /// </summary>
     public int MaxPaths { get; init; } = 1000;
 }
 
@@ -234,6 +240,8 @@ public static class DynamicEntityComposer
         }
 
         var accepted = new List<EntityDef>();
+        var budget = WorkOf(options);
+        var spent = 0L;
 
         // In the order of the ids. The limit of entities counts the accepted ones, so an entity left out for its
         // paths takes no place; and an entity past the limit is not indexed, so it costs nothing.
@@ -250,10 +258,25 @@ public static class DynamicEntityComposer
                 continue;
             }
 
+            // An entity left out for its paths takes no place, so the limit of entities does not bound how many of
+            // them a set has indexed: the budget does. Past it nothing is indexed, whatever the entity is.
+            if (spent >= budget)
+            {
+                left.Add(new BuildFinding(
+                    BuildCodes.DynamicLimitExceeded,
+                    entity.Id,
+                    $"Reading the entities before this one took the {budget} paths one composition reads at most (twice {options.MaxEntities} entities of {options.MaxPaths} paths), "
+                    + "most of them for entities that were left out, so this one is left out unread.",
+                    "work"));
+
+                continue;
+            }
+
             var indexing = new List<BuildFinding>();
 
             // The walk ends at the limit: an entity that is left out for its paths has cost no more than the limit allows.
             ModelAssembler.Index(entity, indexing, options.MaxPaths);
+            spent += Math.Max(1, entity.Paths.Count);
 
             if (indexing.Count > 0 || entity.Paths.Count > options.MaxPaths)
             {
@@ -298,6 +321,22 @@ public static class DynamicEntityComposer
 
     /// <summary>The most characters the prefix of a host's dynamic entities has.</summary>
     public const int MaxPrefixLength = 16;
+
+    /// <summary>
+    /// The paths one composition reads at most, over all the entities of a set: twice what a set at both
+    /// limits has (<c>2 x MaxEntities x MaxPaths</c>). The paths read for an entity count whether it is
+    /// accepted or left out, an entity that is left out for its paths counts with the limit it was read
+    /// to, and once the sum has reached this the entities that follow in the order of the ids are left
+    /// out unread (<see cref="BuildCodes.DynamicLimitExceeded"/>, detail <c>work</c>). The accepted
+    /// entities of a set take at most half of it, so a set is cut only when it also holds entities that
+    /// are left out, and at least <c>MaxEntities</c> of those have been read by then.
+    /// </summary>
+    public static long WorkOf(DynamicEntityOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+
+        return 2L * Math.Max(1, options.MaxEntities) * Math.Max(1, options.MaxPaths);
+    }
 
     /// <summary>
     /// Whether a text can be the prefix of a host's dynamic entities (<see cref="DynamicEntityOptions.Prefix"/>):

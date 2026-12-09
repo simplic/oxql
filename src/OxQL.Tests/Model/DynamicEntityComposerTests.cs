@@ -1372,6 +1372,109 @@ public class DynamicEntityComposerTests
     }
 
     [Fact]
+    public void The_paths_read_for_the_entities_of_one_set_are_bounded_and_what_comes_after_is_left_out_unread()
+    {
+        // Two entities of ten paths at most: one composition reads forty paths, the ones of entities it leaves out included.
+        var narrow = Options with { MaxEntities = 2, MaxPaths = 10 };
+
+        DynamicEntityComposer.WorkOf(narrow).Should().Be(40);
+        DynamicEntityComposer.WorkOf(Options).Should().Be(2L * 200 * 1000);
+
+        // In the order of the ids: an entity of two paths, ten that are read to the limit of ten paths and left out, and one of two paths.
+        var dense = Enumerable.Range(0, 10).Select(index => $"probe.ds_m{index:00}").ToArray();
+        string[] ids = ["probe.ds_a", .. dense, "probe.ds_z"];
+        var types = "{ " + string.Join(", ", ids.Select(id => $"\"{id}\": {(dense.Contains(id) ? Flat(12) : Flat())}")) + " }";
+
+        var composition = DynamicEntityComposer.Compose(Host, Set(types, Storage(ids)), narrow);
+
+        // 2 + 10 + 10 + 10 + 10 paths are read: the budget is spent after the fourth dense entity.
+        composition.Entities.Should().Equal(["probe.ds_a"], "an entity before the dense ones is accepted as it was");
+        composition.Findings.Select(finding => (finding.Code, finding.Target, finding.Detail)).Should().Equal(
+        [
+            .. dense.Take(4).Select(id => (BuildCodes.DynamicLimitExceeded, id, (string?)"paths")),
+            .. dense.Skip(4).Select(id => (BuildCodes.DynamicLimitExceeded, id, (string?)"work")),
+            (BuildCodes.DynamicLimitExceeded, "probe.ds_z", "work"),
+        ]);
+        composition.Findings.Last().Message.Should().Contain("40 paths").And.Contain("left out unread");
+
+        // The same set written backwards is cut at the same entity.
+        var backwards = "{ " + string.Join(", ", ids.Reverse().Select(id => $"\"{id}\": {(dense.Contains(id) ? Flat(12) : Flat())}")) + " }";
+
+        DynamicEntityComposer.Compose(Host, Set(backwards, Storage(ids)), narrow).Findings.Should().BeEquivalentTo(composition.Findings, order => order.WithStrictOrdering());
+
+        // With room for the ten, every one of them is read and left out for its paths, and the entity after them is accepted.
+        var wide = DynamicEntityComposer.Compose(Host, Set(types, Storage(ids)), narrow with { MaxEntities = 6 });
+
+        wide.Entities.Should().Equal("probe.ds_a", "probe.ds_z");
+        wide.Findings.Should().HaveCount(10).And.OnlyContain(finding => finding.Detail == "paths");
+    }
+
+    [Fact]
+    public void A_set_at_both_limits_is_not_cut_for_its_work_also_beside_as_many_entities_that_are_left_out()
+    {
+        // Three entities of exactly ten paths each, every one behind an entity that is read to the limit and left out.
+        var narrow = Options with { MaxEntities = 3, MaxPaths = 10 };
+        string[] ids = ["probe.ds_a_dense", "probe.ds_b", "probe.ds_c_dense", "probe.ds_d", "probe.ds_e_dense", "probe.ds_f", "probe.ds_g"];
+        var types = "{ " + string.Join(", ", ids.Select(id => $"\"{id}\": {(id.EndsWith("_dense", StringComparison.Ordinal) ? Flat(30) : Flat(8))}")) + " }";
+
+        var composition = DynamicEntityComposer.Compose(Host, Set(types, Storage(ids)), narrow);
+
+        composition.Entities.Should().Equal("probe.ds_b", "probe.ds_d", "probe.ds_f");
+        composition.Model.Entities["probe.ds_f"].Paths.Should().HaveCount(10);
+        composition.Findings.Select(finding => (finding.Target, finding.Detail)).Should().Equal(
+            ("probe.ds_a_dense", "paths"), ("probe.ds_c_dense", "paths"), ("probe.ds_e_dense", "paths"), ("probe.ds_g", "entities"));
+    }
+
+    [Fact]
+    public void Ten_thousand_entities_that_are_each_left_out_for_their_paths_cost_one_composition_no_more_than_its_budget()
+    {
+        // Each entity holds a tree of some 300,000 paths and is read to the limit of 1,000. Without a budget for the
+        // composition that is ten million paths; with it, 400 entities are read and the rest is left out unread.
+        const int Levels = 6, Fan = 8, Entities = 10_000;
+        var types = new JsonObject();
+
+        for (var level = 0; level < Levels; level++)
+            types[$"t_l{level}"] = new JsonObject
+            {
+                ["properties"] = new JsonArray([.. Enumerable.Range(0, Fan).Select(member => (JsonNode)(level == Levels - 1
+                    ? new JsonObject { ["name"] = $"m{member}", ["storageName"] = $"m{member}", ["kind"] = "string", ["nullable"] = true }
+                    : new JsonObject { ["name"] = $"m{member}", ["storageName"] = $"m{member}", ["kind"] = "object", ["type"] = $"#/types/t_l{level + 1}", ["nullable"] = true }))]),
+            };
+
+        // A valid entity first in the order of the ids, and one last.
+        var dense = Enumerable.Range(0, Entities).Select(index => $"probe.ds_e{index:00000}").ToArray();
+        string[] ids = ["probe.ds_a", .. dense, "probe.ds_z"];
+
+        foreach (var id in ids)
+            types[id] = JsonNode.Parse(dense.Contains(id)
+                ? Flat(properties: """, { "name": "tree", "storageName": "tree", "kind": "object", "type": "#/types/t_l0", "nullable": true }""")
+                : Flat());
+
+        var set = Set(types, Storage(ids));
+
+        DynamicEntityComposer.Compose(Host, Set(Full), Options);
+
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var allocated = GC.GetAllocatedBytesForCurrentThread();
+        var composition = DynamicEntityComposer.Compose(Host, set, Options);
+
+        allocated = GC.GetAllocatedBytesForCurrentThread() - allocated;
+        watch.Stop();
+
+        composition.Entities.Should().Equal(["probe.ds_a"], "the entity before the dense ones is accepted");
+
+        var byDetail = composition.Findings.ToLookup(finding => finding.Detail);
+
+        composition.Findings.Should().HaveCount(Entities + 1).And.OnlyContain(finding => finding.Code == BuildCodes.DynamicLimitExceeded);
+        byDetail["paths"].Should().HaveCount(400, "twice two hundred entities of a thousand paths are read, less the two paths of the first");
+        byDetail["work"].Should().HaveCount(Entities - 400 + 1);
+        byDetail["work"].Select(finding => finding.Target).Should().Contain("probe.ds_z", "what follows a set that spends the budget is left out whatever it is");
+
+        allocated.Should().BeLessThan(700L * 1024 * 1024, $"the composition allocated {allocated / (1024 * 1024)} MiB");
+        watch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(30));
+    }
+
+    [Fact]
     public void An_entity_costs_no_more_than_the_paths_it_may_have_before_it_is_left_out()
     {
         // Six levels of eight members each: a few hundred characters describe some 300,000 paths an entity.

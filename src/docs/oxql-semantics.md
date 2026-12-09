@@ -1099,7 +1099,9 @@ rule of this document for the kinds it can have, with nothing of its own:
   two organisations' rows lie in one collection.
 - **Changes.** A request binds against the set as its organisation's host has it when the request
   arrives: the host is asked once per request, so every query of a batch binds against the same
-  set. A member that was added binds from the next request on; a cursor cut before stays valid
+  set. A set that changes while the engine reads it is read again, so what a request binds against
+  is a set the host had, under the key the host named for it; a key that names an earlier set again
+  (a change that was undone) binds against that set and no other. A member that was added binds from the next request on; a cursor cut before stays valid
   as long as what it was cut for (the entity, the sort, the conditions) still binds. A member or an
   entity that was taken away is `UNKNOWN_PATH` or `UNKNOWN_ENTITY` from then on.
 - **Joins.** None: a dynamic entity declares no reference in this version.

@@ -14,8 +14,21 @@ namespace OxQL.AspNetCore.Dynamic;
 /// never written, so every organisation's model shares it.
 /// </summary>
 /// <remarks>
+/// <para>
 /// A singleton. The source is the host's and lives per request, so it is handed in by the request
 /// that asks and never kept.
+/// </para>
+/// <para>
+/// A read that fails, or that the source does not answer within <c>OxQL:Dynamic:ReadTimeoutMs</c>,
+/// fails the request that made it and every request that waited for it, and nothing is kept of it:
+/// the next request reads again. Only a read whose request was given up by its caller is taken over
+/// by one that waited.
+/// </para>
+/// <para>
+/// A host's dynamic entities are under the namespace of its own entities. A host that has entities
+/// of its own and none under <see cref="Namespace"/> is refused: when it starts, or, where its model
+/// is not built by then, before the first set is composed.
+/// </para>
 /// </remarks>
 public sealed class DynamicEntityModels
 {
@@ -25,10 +38,14 @@ public sealed class DynamicEntityModels
     private readonly IEntityModelProvider models;
     private readonly DynamicEntityOptions composing;
     private readonly int capacity;
+    private readonly TimeSpan? deadline;
     private readonly ILogger logger;
     private readonly Lock gate = new();
     private readonly Dictionary<Guid, Entry> entries = [];
     private long used;
+
+    /// <summary>The host's own model the namespace was last checked against.</summary>
+    private volatile Model.EntityModel? own;
 
     /// <summary>The models over the host's own model, for dynamic entities under <paramref name="namespace"/>.</summary>
     /// <exception cref="ArgumentException"><paramref name="namespace"/> is not the first segment of an entity id.</exception>
@@ -50,21 +67,65 @@ public sealed class DynamicEntityModels
             MaxPaths = Math.Max(1, options.Dynamic.MaxPaths),
         };
         capacity = Math.Max(1, options.Dynamic.CachedOrganisations);
+        deadline = options.Dynamic.ReadTimeoutMs > 0 ? TimeSpan.FromMilliseconds(options.Dynamic.ReadTimeoutMs) : null;
     }
 
     /// <summary>The first segment of every dynamic entity's id on this host.</summary>
     public string Namespace { get; }
 
     /// <summary>
-    /// The composition of the organisation's set as <paramref name="source"/> has it now, or null
-    /// when the organisation has no dynamic entity. What the source throws reaches the caller, and
-    /// nothing is kept of it.
+    /// What a request of this host would accept of <paramref name="set"/>: composed with the host's
+    /// own model under its namespace and its configured limits, as <see cref="ForAsync"/> composes the
+    /// set its source reads. Nothing is read from a source and nothing is kept, so a host calls this
+    /// when a definition is saved and refuses there what a request would leave out.
     /// </summary>
+    /// <exception cref="InvalidOperationException">The host's own entities are under another namespace.</exception>
+    public DynamicEntityComposition Compose(DynamicEntitySet set)
+    {
+        ArgumentNullException.ThrowIfNull(set);
+
+        return DynamicEntityComposer.Compose(Own(), set, composing);
+    }
+
+    /// <summary>
+    /// Refuses a host whose own entities are all under another namespace than its dynamic ones:
+    /// explain names one service a host, and the entities of both are that service's.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The host has entities of its own and none under <see cref="Namespace"/>.</exception>
+    public void Verify() => Own();
+
+    /// <summary>The host's own model, checked once against the namespace of its dynamic entities.</summary>
+    private Model.EntityModel Own()
+    {
+        var model = models.Model;
+
+        if (ReferenceEquals(model, own))
+            return model;
+
+        if (model.Entities.Count > 0 && !model.Entities.Values.Any(entity => entity.Namespace == Namespace))
+            throw new InvalidOperationException(
+                $"OxQL dynamic entities are registered under the namespace '{Namespace}', but this host's own entities are under "
+                + $"{string.Join(", ", model.Entities.Values.Select(entity => $"'{entity.Namespace}'").Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal))}. "
+                + "A host's dynamic entities are under the namespace of its own entities: register them under that one (AddOxQLDynamicEntities).");
+
+        own = model;
+
+        return model;
+    }
+
+    /// <summary>
+    /// The composition of the organisation's set as <paramref name="source"/> has it now, or null
+    /// when the organisation has no dynamic entity. What the source throws reaches the caller, and so
+    /// does a <see cref="TimeoutException"/> when it does not answer in time; nothing is kept of either.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The host's own entities are under another namespace.</exception>
     public async ValueTask<DynamicEntityComposition?> ForAsync(IDynamicEntitySource source, Guid organisation, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(source);
 
-        var key = await source.CacheKeyAsync(organisation, cancellationToken).ConfigureAwait(false);
+        Own();
+
+        var key = await AnsweredAsync(token => source.CacheKeyAsync(organisation, token), "for the cache key", cancellationToken).ConfigureAwait(false);
 
         if (key is null)
         {
@@ -96,11 +157,12 @@ public sealed class DynamicEntityModels
 
             try
             {
+                // A read that failed fails the ones that waited for it the same way: nobody reads again for them.
                 return await entry.Composed.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception) when (entry.Composed.Task.IsFaulted && !cancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException) when (entry.Composed.Task.IsCanceled && !cancellationToken.IsCancellationRequested)
             {
-                // The request that read the set failed or was given up; this one reads the set itself.
+                // The request that read the set was given up by its caller; this one reads the set itself.
             }
         }
     }
@@ -109,11 +171,15 @@ public sealed class DynamicEntityModels
     {
         try
         {
-            var set = await source.ReadAsync(organisation, cancellationToken).ConfigureAwait(false);
-            var composition = DynamicEntityComposer.Compose(models.Model, set, composing);
+            var set = await AnsweredAsync(token => source.ReadAsync(organisation, token), "with the set", cancellationToken).ConfigureAwait(false);
+            var composition = DynamicEntityComposer.Compose(Own(), set, composing);
 
             Log(organisation, composition);
             entry.Composed.SetResult(composition);
+
+            // The reads that were in flight kept their places; now that this one has ended, the cache is brought back to its size.
+            lock (gate)
+                Trim(organisation);
 
             return composition;
         }
@@ -123,22 +189,77 @@ public sealed class DynamicEntityModels
                 if (entries.TryGetValue(organisation, out var kept) && ReferenceEquals(kept, entry))
                     entries.Remove(organisation);
 
-            entry.Composed.SetException(exception);
-            // Read here, so a failure nobody waited for is not reported as unobserved.
-            _ = entry.Composed.Task.Exception;
+            if (exception is OperationCanceledException && cancellationToken.IsCancellationRequested)
+            {
+                // Given up by its caller, which says nothing about the set: one that waited reads it.
+                entry.Composed.TrySetCanceled(cancellationToken);
+            }
+            else
+            {
+                entry.Composed.SetException(exception);
+                // Read here, so a failure nobody waited for is not reported as unobserved.
+                _ = entry.Composed.Task.Exception;
+            }
 
             throw;
         }
     }
 
-    /// <summary>Drops the organisations used longest ago while there are more than the host keeps; never the one just added.</summary>
-    private void Trim(Guid added)
+    /// <summary>
+    /// What the source answers, or a <see cref="TimeoutException"/> once <c>OxQL:Dynamic:ReadTimeoutMs</c>
+    /// have passed. The source is handed a token that ends then, and one that does not honour it is left
+    /// behind all the same. The caller's own cancellation travels as itself.
+    /// </summary>
+    private async Task<T> AnsweredAsync<T>(Func<CancellationToken, ValueTask<T>> ask, string asked, CancellationToken cancellationToken)
+    {
+        if (deadline is not { } within)
+            return await ask(cancellationToken).ConfigureAwait(false);
+
+        using var limited = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+
+        limited.CancelAfter(within);
+
+        var answer = ask(limited.Token).AsTask();
+
+        try
+        {
+            return await answer.WaitAsync(limited.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (limited.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            Abandon(answer);
+
+            throw new TimeoutException($"The host's dynamic entity source did not answer {asked} within {within.TotalMilliseconds:0} ms (OxQL:Dynamic:ReadTimeoutMs).");
+        }
+        catch (OperationCanceledException) when (!answer.IsCompleted)
+        {
+            // The caller gave up, and the source has not ended yet.
+            Abandon(answer);
+
+            throw;
+        }
+    }
+
+    /// <summary>What a call that was left behind ends with belongs to nobody: it is read, so it is not reported as unobserved.</summary>
+    private static void Abandon(Task answer) =>
+        _ = answer.ContinueWith(static late => _ = late.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+
+    /// <summary>
+    /// Drops the organisations used longest ago while there are more than the host keeps; never the
+    /// one named, and never one whose set is being read: the requests waiting for that read hold it,
+    /// and dropping it would have the organisation's next request read the set a second time. So
+    /// the cache is above its size for as long as more reads run than it keeps.
+    /// </summary>
+    private void Trim(Guid kept)
     {
         while (entries.Count > capacity)
         {
-            var oldest = entries.Where(pair => pair.Key != added).MinBy(pair => pair.Value.Used);
+            var idle = entries.Where(pair => pair.Key != kept && pair.Value.Composed.Task.IsCompleted).ToList();
 
-            entries.Remove(oldest.Key);
+            if (idle.Count == 0)
+                return;
+
+            entries.Remove(idle.MinBy(pair => pair.Value.Used).Key);
         }
     }
 

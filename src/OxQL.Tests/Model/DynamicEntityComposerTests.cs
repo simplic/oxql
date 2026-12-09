@@ -162,6 +162,67 @@ public class DynamicEntityComposerTests
     }
 
     [Fact]
+    public void A_day_is_a_member_and_the_element_of_an_array_bound_as_a_date_and_published_as_one()
+    {
+        var composition = Changed(types =>
+        {
+            var properties = types[Kpi]!["properties"]!.AsArray();
+
+            properties.Add(NewProperty("booked", "date"));
+            properties.Add(new JsonObject
+            {
+                // Written another way than the canonical form has it: the members in another order.
+                ["of"] = new JsonObject { ["kind"] = "date" },
+                ["nullable"] = true,
+                ["kind"] = "array",
+                ["storageName"] = "days_off",
+                ["name"] = "daysOff",
+            });
+        });
+
+        composition.Findings.Should().BeEmpty();
+        composition.Entities.Should().Equal(Kpi);
+
+        var entity = composition.Model.Entities[Kpi];
+
+        // One representation: a BSON date, which the binder reads as midnight UTC of the day.
+        entity.Path("booked")!.Shape.Kind.Should().Be(Kind.Date);
+        entity.Path("booked")!.Shape.Representation.Should().Be(Representation.Of(BsonType.DateTime));
+        entity.Path("daysOff")!.Shape.Kind.Should().Be(Kind.Array);
+        entity.Path("daysOff")!.Shape.Leaf.Kind.Should().Be(Kind.Date);
+        entity.Path("daysOff")!.Shape.Leaf.Representation.Should().Be(Representation.Of(BsonType.DateTime));
+
+        // A dateTime beside it stays one: the two kinds are told apart by what the set says.
+        entity.Path("day")!.Shape.Kind.Should().Be(Kind.DateTime);
+
+        composition.Types.Should().Contain(
+            """{"name":"raw","storageName":"raw","kind":"unknown","nullable":true},"""
+            + """{"name":"booked","storageName":"booked","kind":"date","nullable":true},"""
+            + """{"name":"daysOff","storageName":"days_off","kind":"array","of":{"kind":"date"},"nullable":true}]}""");
+        composition.Revision.Should().Be("sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(composition.Types))));
+        composition.Revision.Should().NotBe(Compose(Full).Revision);
+    }
+
+    [Fact]
+    public void A_day_says_no_more_than_a_member_of_another_kind_may()
+    {
+        // No stored representation of its own (a day as text) and no array of arrays through it.
+        Changed(types => types[Kpi]!["properties"]!.AsArray().Add(new JsonObject
+            {
+                ["name"] = "booked", ["storageName"] = "booked", ["kind"] = "date", ["nullable"] = true, ["storedAs"] = "string",
+            }))
+            .Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding =>
+                finding.Code == BuildCodes.DynamicFeatureUnsupported && finding.Target == $"{Kpi}#booked");
+
+        Changed(types => types[Kpi]!["properties"]!.AsArray().Add(new JsonObject
+            {
+                ["name"] = "booked", ["storageName"] = "booked", ["kind"] = "date", ["nullable"] = true, ["of"] = new JsonObject { ["kind"] = "date" },
+            }))
+            .Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding =>
+                finding.Code == BuildCodes.DynamicMemberInvalid && finding.Target == $"{Kpi}#booked");
+    }
+
+    [Fact]
     public void What_a_member_says_beside_its_shape_is_read_as_a_static_members_is()
     {
         var entity = Compose(Full).Model.Entities[Kpi];
@@ -520,7 +581,6 @@ public class DynamicEntityComposerTests
     [Theory]
     [InlineData("int")]
     [InlineData("double")]
-    [InlineData("date")]
     [InlineData("timeSpan")]
     [InlineData("enum")]
     [InlineData("binary")]
@@ -948,6 +1008,296 @@ public class DynamicEntityComposerTests
         composition.Types.Should().StartWith("{\"probe.kpi_flat\":").And.NotContain("t_kpi");
 
         DynamicEntityComposer.Compose(Host, Set(Full), Options with { MaxPaths = 21 }).Findings.Should().BeEmpty("the entity has 21 paths");
+    }
+
+    // ---- the two limits together ----------------------------------------------------------------
+
+    /// <summary>An entity of the key, the scope and <paramref name="members"/> further members.</summary>
+    private static string Flat(int members = 0, string before = "", string properties = "") => $$"""
+        {
+          {{before}}
+          "entity": true,
+          "properties": [
+            { "name": "id", "storageName": "_id", "kind": "guid", "nullable": false },
+            { "name": "organizationId", "storageName": "org", "kind": "guid", "nullable": false }
+            {{string.Concat(Enumerable.Range(0, members).Select(index => $$""", { "name": "m{{index}}", "storageName": "m{{index}}", "kind": "long", "nullable": true }"""))}}
+            {{properties}}
+          ]
+        }
+        """;
+
+    [Fact]
+    public void An_entity_left_out_for_its_paths_takes_no_place_of_the_entity_limit()
+    {
+        var composition = DynamicEntityComposer.Compose(
+            Host,
+            Set(
+                $$"""{ "probe.a_wide": {{Flat(10)}}, "probe.b": {{Flat()}}, "probe.c": {{Flat()}}, "probe.d": {{Flat()}} }""",
+                Storage("probe.a_wide", "probe.b", "probe.c", "probe.d")),
+            Options with { MaxEntities = 2, MaxPaths = 5 });
+
+        composition.Entities.Should().Equal(["probe.b", "probe.c"], "the limit counts the entities that are accepted");
+        composition.Findings.Select(finding => (finding.Code, finding.Target, finding.Detail)).Should().Equal(
+            (BuildCodes.DynamicLimitExceeded, "probe.a_wide", "paths"),
+            (BuildCodes.DynamicLimitExceeded, "probe.d", "entities"));
+    }
+
+    [Fact]
+    public void The_findings_come_in_one_order_however_the_set_is_written()
+    {
+        // An id that cannot be read, an entry that breaks a rule of its own, then what leaves whole entities out, by id whichever rule it was.
+        var entries = new[]
+        {
+            $$""" "probe.f_storage": {{Flat()}} """,
+            $$""" "probe.e_type": {{Flat(properties: """, { "name": "held", "storageName": "held", "kind": "object", "type": "#/types/t_gone", "nullable": true }""")}} """,
+            $$""" "probe.d": {{Flat()}} """,
+            $$""" "probe.c_wide": {{Flat(10)}} """,
+            $$""" "probe.b_kind": {{Flat(properties: """, { "name": "ratio", "storageName": "ratio", "kind": "double", "nullable": true }""")}} """,
+            $$""" "probe.a": {{Flat()}} """,
+            $$""" "probe.g": {{Flat()}} """,
+            $$""" "probe.x\ud800": {{Flat()}} """,
+        };
+        var storage = Storage("probe.a", "probe.b_kind", "probe.c_wide", "probe.d", "probe.e_type", "probe.g");
+        var options = Options with { MaxEntities = 2, MaxPaths = 5 };
+
+        var forwards = DynamicEntityComposer.Compose(Host, Set("{" + string.Join(",", entries) + "}", storage), options);
+        var backwards = DynamicEntityComposer.Compose(Host, Set("{" + string.Join(",", entries.Reverse()) + "}", storage), options);
+
+        forwards.Entities.Should().Equal("probe.a", "probe.d");
+        forwards.Findings.Select(finding => (finding.Code, finding.Target, finding.Detail)).Should().Equal(
+            (BuildCodes.DynamicIdInvalid, "probe", null),
+            (BuildCodes.DynamicKindUnsupported, "probe.b_kind#ratio", "double"),
+            (BuildCodes.DynamicLimitExceeded, "probe.c_wide", "paths"),
+            (BuildCodes.DynamicTypeUnresolved, "probe.e_type", "t_gone"),
+            (BuildCodes.DynamicEntityStorageMissing, "probe.f_storage", null),
+            (BuildCodes.DynamicLimitExceeded, "probe.g", "entities"));
+        backwards.Findings.Should().Equal(forwards.Findings);
+        backwards.Types.Should().Be(forwards.Types);
+    }
+
+    // ---- what a set cannot do to the host -------------------------------------------------------
+
+    /// <summary>The full set and one more entity, written as text: a text the JSON reader refuses does not pass a JSON node.</summary>
+    private static string FullAnd(string id, string entry) => "{ \"" + id + "\": " + entry + "," + Full.TrimStart()[1..];
+
+    [Theory]
+    [InlineData("\"description\": \"\\ud800\",", "")]
+    [InlineData("\"displayName\": \"\\udc00 x\",", "")]
+    [InlineData("\"x\\ud800\": 1,", "")]
+    [InlineData("", ", { \"name\": \"note\", \"storageName\": \"note\", \"kind\": \"string\", \"nullable\": true, \"description\": \"\\ud83d\" }")]
+    [InlineData("", ", { \"name\": \"note\", \"storageName\": \"n\\ud800\", \"kind\": \"string\", \"nullable\": true }")]
+    [InlineData("", ", { \"name\": \"n\\ud800\", \"storageName\": \"note\", \"kind\": \"string\", \"nullable\": true }")]
+    [InlineData("", ", { \"name\": \"note\", \"storageName\": \"note\", \"kind\": \"\\ud800\", \"nullable\": true }")]
+    [InlineData("", ", { \"name\": \"note\", \"storageName\": \"note\", \"kind\": \"object\", \"type\": \"#/types/t_\\ud800\", \"nullable\": true }")]
+    [InlineData("", ", { \"name\": \"note\", \"storageName\": \"note\", \"kind\": \"string\", \"nullable\": true, \"deprecated\": { \"note\": \"\\ud800\" } }")]
+    [InlineData("", ", { \"name\": \"note\", \"storageName\": \"note\", \"kind\": \"string\", \"nullable\": true, \"n\\ud800\": true }")]
+    public void A_text_the_json_reader_refuses_leaves_out_the_entry_it_stands_in_and_no_other(string before, string properties)
+    {
+        // Half of a surrogate pair, written as an escape: valid JSON, and no text.
+        var composition = Compose(FullAnd("probe.kpi_broken", Flat(before: before, properties: properties)), Storage(Kpi, "probe.kpi_broken"));
+
+        composition.Entities.Should().Equal(Kpi);
+        composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding =>
+            finding.Code == BuildCodes.DynamicMemberInvalid && finding.Target.StartsWith("probe.kpi_broken", StringComparison.Ordinal));
+        composition.Types.Should().Be(Compose(Full).Types);
+    }
+
+    [Fact]
+    public void Such_a_text_in_a_structural_type_leaves_out_the_type_and_the_entities_that_hold_it()
+    {
+        var composition = Compose(
+            FullAnd("probe.kpi_flat", Flat()).Replace("\"description\": \"Where the day went.\"", "\"description\": \"\\udfff\"", StringComparison.Ordinal),
+            Storage(Kpi, "probe.kpi_flat"));
+
+        composition.Entities.Should().Equal("probe.kpi_flat");
+        composition.Findings.Select(finding => (finding.Code, finding.Target, finding.Detail)).Should().Equal(
+            (BuildCodes.DynamicMemberInvalid, "t_kpiRoute", "description"),
+            (BuildCodes.DynamicTypeUnresolved, Kpi, "t_kpiRoute"));
+    }
+
+    [Fact]
+    public void An_id_the_json_reader_refuses_leaves_out_its_entry_and_names_the_set()
+    {
+        var composition = Compose(FullAnd("probe.b\\ud800", Flat()));
+
+        composition.Entities.Should().Equal(Kpi);
+        composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding => finding.Code == BuildCodes.DynamicIdInvalid && finding.Target == "probe");
+    }
+
+    /// <summary>A storage table that fails when it is asked, as a host's own dictionary may.</summary>
+    private sealed class FailingStorage : IReadOnlyDictionary<string, EntityStorage>
+    {
+        public EntityStorage this[string key] => throw new InvalidDataException("secret of the store");
+
+        public IEnumerable<string> Keys => [];
+
+        public IEnumerable<EntityStorage> Values => [];
+
+        public int Count => 0;
+
+        public bool ContainsKey(string key) => throw new InvalidDataException("secret of the store");
+
+        public bool TryGetValue(string key, out EntityStorage value) => throw new InvalidDataException("secret of the store");
+
+        public IEnumerator<KeyValuePair<string, EntityStorage>> GetEnumerator() => Enumerable.Empty<KeyValuePair<string, EntityStorage>>().GetEnumerator();
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    [Fact]
+    public void A_set_that_cannot_be_read_at_all_is_refused_whole_and_the_host_keeps_its_own_model()
+    {
+        var failing = () => DynamicEntityComposer.Compose(Host, Set(Full, new FailingStorage()), Options);
+
+        var failed = failing.Should().NotThrow().Subject;
+
+        failed.Model.Should().BeSameAs(Host);
+        failed.Entities.Should().BeEmpty();
+        failed.Types.Should().Be("{}");
+        failed.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding =>
+            finding.Code == BuildCodes.DynamicSetUnreadable && finding.Target == "probe" && finding.Message.Contains("InvalidDataException") && !finding.Message.Contains("secret"));
+
+        // A set whose document the host has disposed of by the time it is composed.
+        var document = JsonDocument.Parse(Full);
+        var disposed = new DynamicEntitySet(document.RootElement, KpiStorage);
+
+        document.Dispose();
+
+        var gone = () => DynamicEntityComposer.Compose(Host, disposed, Options);
+
+        gone.Should().NotThrow().Subject.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding =>
+            finding.Code == BuildCodes.DynamicSetUnreadable && finding.Message.Contains("ObjectDisposedException"));
+    }
+
+    [Theory]
+    [InlineData("__oxIx0")]
+    [InlineData("__oxFlat")]
+    [InlineData("__")]
+    [InlineData("__trips")]
+    public void A_member_is_not_stored_under_a_name_the_engine_adds_to_a_row_itself(string storageName)
+    {
+        // The compiler keeps its own fields under '__' while a pipeline runs, and removes them: a stored member there would be overwritten and unset.
+        var root = Changed(types => Property(types, Kpi, "trips")["storageName"] = storageName);
+
+        root.Model.Should().BeSameAs(Host);
+        root.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding =>
+            finding.Code == BuildCodes.DynamicMemberInvalid && finding.Target == $"{Kpi}#trips" && finding.Detail == storageName);
+
+        var nested = Changed(types => Property(types, "t_kpiStop", "city")["storageName"] = storageName);
+
+        nested.Model.Should().BeSameAs(Host);
+        nested.Findings.Select(finding => (finding.Code, finding.Target)).Should().Equal(
+            (BuildCodes.DynamicMemberInvalid, "t_kpiStop#city"),
+            (BuildCodes.DynamicTypeUnresolved, Kpi));
+    }
+
+    [Theory]
+    [InlineData("_trips")]
+    [InlineData("trips__")]
+    [InlineData("tr__ips")]
+    public void An_underscore_elsewhere_in_a_storage_name_is_the_hosts_to_use(string storageName)
+    {
+        var composition = Changed(types => Property(types, Kpi, "trips")["storageName"] = storageName);
+
+        composition.Findings.Should().BeEmpty();
+        composition.Model.Entities[Kpi].Path("trips")!.Storage.Should().Be(storageName);
+    }
+
+    /// <summary>An entity that holds the first of <paramref name="length"/> types, each of which holds the next; the last holds <paramref name="last"/>, or a text.</summary>
+    private static DynamicEntitySet Chain(int length, string? last = null)
+    {
+        var types = new JsonObject
+        {
+            ["probe.kpi_deep"] = JsonNode.Parse(Flat(properties: """, { "name": "next", "storageName": "next", "kind": "object", "type": "#/types/t_c0", "nullable": true }""")),
+            ["probe.kpi_flat"] = JsonNode.Parse(Flat()),
+        };
+
+        for (var index = 0; index < length; index++)
+            types[$"t_c{index}"] = new JsonObject
+            {
+                ["properties"] = new JsonArray(index < length - 1 || last is not null
+                    ? new JsonObject { ["name"] = "next", ["storageName"] = "next", ["kind"] = "object", ["type"] = "#/types/" + (index < length - 1 ? $"t_c{index + 1}" : last), ["nullable"] = true }
+                    : new JsonObject { ["name"] = "leaf", ["storageName"] = "leaf", ["kind"] = "string", ["nullable"] = true }),
+            };
+
+        return Set(types, Storage("probe.kpi_deep", "probe.kpi_flat"));
+    }
+
+    [Theory]
+    [InlineData(31, null)]
+    [InlineData(200, "paths")]
+    [InlineData(5_000, "paths")]
+    [InlineData(100_000, "paths")]
+    public void A_chain_of_types_of_any_length_is_read_without_a_call_inside_a_call(int length, string? refused)
+    {
+        // The stack of the thread that composes is not the set's to use up: 100,000 types in a row are read like 31.
+        var composition = DynamicEntityComposer.Compose(Host, Chain(length), Options);
+
+        if (refused is null)
+        {
+            composition.Findings.Should().BeEmpty("the leaf is the 32nd segment, the deepest a path goes");
+            composition.Entities.Should().Equal("probe.kpi_deep", "probe.kpi_flat");
+            return;
+        }
+
+        composition.Entities.Should().Equal("probe.kpi_flat");
+        composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding =>
+            finding.Code == BuildCodes.DynamicLimitExceeded && finding.Target == "probe.kpi_deep" && finding.Detail == refused);
+    }
+
+    [Theory]
+    [InlineData("t_c0")]
+    [InlineData("t_c99999")]
+    [InlineData("t_missing")]
+    [InlineData("probe.kpi_flat")]
+    public void A_type_at_the_end_of_a_long_chain_that_cannot_be_held_takes_out_everything_above_it(string last)
+    {
+        // A circle through the whole chain, a type that holds itself, one that is not there, and an entity.
+        var composition = DynamicEntityComposer.Compose(Host, Chain(100_000, last), Options);
+
+        composition.Entities.Should().Equal("probe.kpi_flat");
+        composition.Findings.Should().Contain(finding => finding.Code == BuildCodes.DynamicTypeUnresolved && finding.Target == "probe.kpi_deep" && finding.Detail == "t_c0");
+    }
+
+    [Fact]
+    public void An_entity_costs_no_more_than_the_paths_it_may_have_before_it_is_left_out()
+    {
+        // Six levels of eight members each: a few hundred characters describe some 300,000 paths an entity.
+        const int Levels = 6, Fan = 8, Entities = 200;
+        var types = new JsonObject();
+
+        for (var level = 0; level < Levels; level++)
+            types[$"t_l{level}"] = new JsonObject
+            {
+                ["properties"] = new JsonArray([.. Enumerable.Range(0, Fan).Select(member => (JsonNode)(level == Levels - 1
+                    ? new JsonObject { ["name"] = $"m{member}", ["storageName"] = $"m{member}", ["kind"] = "string", ["nullable"] = true }
+                    : new JsonObject { ["name"] = $"m{member}", ["storageName"] = $"m{member}", ["kind"] = "object", ["type"] = $"#/types/t_l{level + 1}", ["nullable"] = true }))]),
+            };
+
+        var ids = Enumerable.Range(0, Entities).Select(index => $"probe.e{index:000}").ToArray();
+
+        foreach (var id in ids)
+            types[id] = JsonNode.Parse(Flat(properties: """, { "name": "tree", "storageName": "tree", "kind": "object", "type": "#/types/t_l0", "nullable": true }"""));
+
+        var set = Set(types, Storage(ids));
+
+        // Warm, so the measurement is the composition's own.
+        DynamicEntityComposer.Compose(Host, Set(Full), Options);
+
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var allocated = GC.GetAllocatedBytesForCurrentThread();
+        var composition = DynamicEntityComposer.Compose(Host, set, Options);
+
+        allocated = GC.GetAllocatedBytesForCurrentThread() - allocated;
+        watch.Stop();
+
+        composition.Entities.Should().BeEmpty();
+        composition.Findings.Should().HaveCount(Entities).And.OnlyContain(finding => finding.Code == BuildCodes.DynamicLimitExceeded && finding.Detail == "paths");
+
+        // Indexed to the ceiling of a static entity (20,000 paths) the set allocated 1.7 GiB and took seconds; at the limit of
+        // a dynamic one (1,000) it is a twentieth. The bounds are far above what it takes and far below what it took.
+        allocated.Should().BeLessThan(600L * 1024 * 1024, $"the composition allocated {allocated / (1024 * 1024)} MiB");
+        watch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(30));
     }
 
     [Theory]

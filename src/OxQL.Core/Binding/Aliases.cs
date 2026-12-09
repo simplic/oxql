@@ -14,7 +14,7 @@ public static class Aliases
     public const string KeyStorage = "_id";
 
     /// <summary>The prefix of every field the compiler adds to a row for its own use and removes again.</summary>
-    public const string ReservedPrefix = "__";
+    public const string ReservedPrefix = OxQL.Model.Build.WireNames.CompilerPrefix;
 
     /// <summary>The suffix of the temporary field a local resolve joins into, next to its alias.</summary>
     public const string ReservedSuffix = "__arr";

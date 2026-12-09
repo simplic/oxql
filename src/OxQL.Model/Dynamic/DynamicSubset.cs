@@ -25,6 +25,8 @@ internal sealed class DynamicEntry(string id, bool isEntity)
 /// may use, each on its own, and writes the ones that keep to it in canonical form. The subset
 /// is closed: a member of the format that is not listed here leaves the entry out, so nothing
 /// is published and nothing reaches the document reader that this reader has not understood.
+/// A name or a text the JSON reader does not hand out (half of a surrogate pair written as an
+/// escape) leaves out the entry it stands in, and an id that cannot be read its entry.
 /// </summary>
 internal sealed class DynamicSubset(EntityModel model, DynamicEntityOptions options, List<BuildFinding> findings)
 {
@@ -64,17 +66,27 @@ internal sealed class DynamicSubset(EntityModel model, DynamicEntityOptions opti
     {
         var entries = new SortedDictionary<string, DynamicEntry>(StringComparer.Ordinal);
         var twice = new HashSet<string>(StringComparer.Ordinal);
+        var named = new List<(string Id, JsonElement Entry)>();
+
+        // An id that is no text has no place in the order of the ids: its finding comes first, and it names the set.
+        foreach (var property in types.EnumerateObject())
+        {
+            if (NameOf(property) is { } id)
+                named.Add((id, property.Value));
+            else
+                Find(BuildCodes.DynamicIdInvalid, options.Namespace, "An id of the set cannot be read as text, so its entry is left out.");
+        }
 
         // In the order of the ids, so the findings of one set are the same however it is written.
-        foreach (var property in types.EnumerateObject().OrderBy(property => property.Name, StringComparer.Ordinal))
+        foreach (var (id, entry) in named.OrderBy(pair => pair.Id, StringComparer.Ordinal))
         {
-            if (entries.ContainsKey(property.Name))
+            if (entries.ContainsKey(id))
             {
-                twice.Add(property.Name);
+                twice.Add(id);
                 continue;
             }
 
-            entries[property.Name] = ReadEntry(property.Name, property.Value);
+            entries[id] = ReadEntry(id, entry);
         }
 
         foreach (var id in twice.Order(StringComparer.Ordinal))
@@ -86,10 +98,29 @@ internal sealed class DynamicSubset(EntityModel model, DynamicEntityOptions opti
         return entries;
     }
 
+    /// <summary>One entry on its own: what it cannot be read for leaves it out and no other.</summary>
     private DynamicEntry ReadEntry(string id, JsonElement entry)
     {
-        var entityId = IsEntityId(id, options.Namespace);
         var result = new DynamicEntry(id, isEntity: !IsStructuralId(id));
+
+        try
+        {
+            result.Canonical = Describe(result, entry);
+        }
+        catch (InvalidOperationException exception) when (exception is not ObjectDisposedException)
+        {
+            // The JSON reader hands out no text that is not one (a lone half of a surrogate pair), wherever in the entry it stands.
+            Find(BuildCodes.DynamicMemberInvalid, id, "A name or a text of the entry cannot be read as text, so the entry is left out.");
+        }
+
+        return result;
+    }
+
+    /// <summary>The entry in canonical form, or null when a rule leaves it out.</summary>
+    private byte[]? Describe(DynamicEntry result, JsonElement entry)
+    {
+        var id = result.Id;
+        var entityId = IsEntityId(id, options.Namespace);
 
         if (!entityId && result.IsEntity)
         {
@@ -98,13 +129,13 @@ internal sealed class DynamicSubset(EntityModel model, DynamicEntityOptions opti
                 id,
                 $"The id is neither an entity id of this host ('{options.Namespace}.<entity>', each segment a lower-case letter followed by lower-case letters, digits and '_') nor a structural id ('t_' and a name), so the entry is left out.");
 
-            return result;
+            return null;
         }
 
         if (entry.ValueKind != JsonValueKind.Object)
         {
             Find(BuildCodes.DynamicMemberInvalid, id, "The entry is not an object, so it is left out.");
-            return result;
+            return null;
         }
 
         var ok = true;
@@ -153,7 +184,7 @@ internal sealed class DynamicSubset(EntityModel model, DynamicEntityOptions opti
         }
 
         if (!ok)
-            return result;
+            return null;
 
         var buffer = new ArrayBufferWriter<byte>();
 
@@ -195,9 +226,7 @@ internal sealed class DynamicSubset(EntityModel model, DynamicEntityOptions opti
             writer.WriteEndObject();
         }
 
-        result.Canonical = buffer.WrittenSpan.ToArray();
-
-        return result;
+        return buffer.WrittenSpan.ToArray();
     }
 
     /// <summary>The property list in canonical form, or null when the entry has none or one of its members breaks a rule.</summary>
@@ -230,14 +259,13 @@ internal sealed class DynamicSubset(EntityModel model, DynamicEntityOptions opti
         if (descriptor.ValueKind != JsonValueKind.Object)
             return Find(BuildCodes.DynamicMemberInvalid, id, "A property is not an object, so the entry is left out.");
 
-        if (!Present(descriptor, "name", out var named) || named.ValueKind != JsonValueKind.String || !IsMemberName(named.GetString()!))
+        if (!Present(descriptor, "name", out var named) || named.ValueKind != JsonValueKind.String || TextOf(named) is not { } name || !IsMemberName(name))
             return Find(
                 BuildCodes.DynamicMemberInvalid,
                 id,
                 "A property has no name that is a wire name (a lower-case letter followed by letters, digits and '_'), so the entry is left out.",
                 Present(descriptor, "name", out named) ? named.GetRawText() : null);
 
-        var name = named.GetString()!;
         var label = $"{id}#{name}";
         var ok = Closed(descriptor, PropertyMembers, label);
 
@@ -257,6 +285,14 @@ internal sealed class DynamicSubset(EntityModel model, DynamicEntityOptions opti
                 BuildCodes.DynamicMemberInvalid,
                 label,
                 "The property names no storage name, or one with '.', '$', '*' or '#' in it, so the entry is left out. A dynamic entity says where each member is stored.",
+                storage);
+        }
+        else if (storage.StartsWith(WireNames.CompilerPrefix, StringComparison.Ordinal))
+        {
+            ok = Find(
+                BuildCodes.DynamicMemberInvalid,
+                label,
+                $"The property is stored under a name that starts with '{WireNames.CompilerPrefix}', which belongs to the fields the engine adds to a row and removes again, so the entry is left out.",
                 storage);
         }
         else if (!members.Storages.Add(storage))
@@ -365,8 +401,8 @@ internal sealed class DynamicSubset(EntityModel model, DynamicEntityOptions opti
                 BuildCodes.DynamicKindUnsupported,
                 label,
                 element
-                    ? "The elements of the array have no kind a dynamic entity can hold in an array (string, long, decimal, bool, dateTime, guid, object, unknown), so the entry is left out."
-                    : "The property has no kind a dynamic entity can have (string, long, decimal, bool, dateTime, guid, object, array, unknown), so the entry is left out.",
+                    ? "The elements of the array have no kind a dynamic entity can hold in an array (string, long, decimal, bool, date, dateTime, guid, object, unknown), so the entry is left out."
+                    : "The property has no kind a dynamic entity can have (string, long, decimal, bool, date, dateTime, guid, object, array, unknown), so the entry is left out.",
                 spelled);
 
         kind = parsed;
@@ -415,9 +451,14 @@ internal sealed class DynamicSubset(EntityModel model, DynamicEntityOptions opti
         return ok;
     }
 
-    /// <summary>The kinds a dynamic entity's members have: the ones the document reader stores in one representation each.</summary>
+    /// <summary>
+    /// The kinds a dynamic entity's members have: the ones the document reader stores in one
+    /// representation each. A <see cref="Kind.Date"/> is a BSON date at midnight UTC of its day, and
+    /// the host owes that: the engine matches a day by that instant and has no tolerant mode for one
+    /// written at another time of day.
+    /// </summary>
     private static bool Admitted(Kind kind) =>
-        kind is Kind.String or Kind.Long or Kind.Decimal or Kind.Bool or Kind.DateTime or Kind.Guid or Kind.Object or Kind.Array or Kind.Unknown;
+        kind is Kind.String or Kind.Long or Kind.Decimal or Kind.Bool or Kind.Date or Kind.DateTime or Kind.Guid or Kind.Object or Kind.Array or Kind.Unknown;
 
     private bool ReadConstraints(JsonElement descriptor, string label, Kind kind, out ConstraintsDef? constraints)
     {
@@ -566,9 +607,36 @@ internal sealed class DynamicSubset(EntityModel model, DynamicEntityOptions opti
         if (value.ValueKind != JsonValueKind.String)
             return Find(BuildCodes.DynamicMemberInvalid, label, $"'{member}' is not a text, so the entry is left out.", member);
 
-        text = value.GetString();
+        text = TextOf(value);
 
-        return true;
+        return text is not null
+            || Find(BuildCodes.DynamicMemberInvalid, label, $"'{member}' cannot be read as text (half of a surrogate pair stands alone in it), so the entry is left out.", member);
+    }
+
+    /// <summary>The text of a JSON string, or null when the JSON reader does not hand it out: an escape that is half of a surrogate pair.</summary>
+    private static string? TextOf(JsonElement value)
+    {
+        try
+        {
+            return value.GetString();
+        }
+        catch (InvalidOperationException exception) when (exception is not ObjectDisposedException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The name of a member, or null when the JSON reader does not hand it out.</summary>
+    private static string? NameOf(JsonProperty property)
+    {
+        try
+        {
+            return property.Name;
+        }
+        catch (InvalidOperationException exception) when (exception is not ObjectDisposedException)
+        {
+            return null;
+        }
     }
 
     /// <summary>Whether an object has a member that is not null (the last one, where it is written twice).</summary>

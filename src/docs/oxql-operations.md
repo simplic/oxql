@@ -728,11 +728,14 @@ schema documents asks for the member rows with `include: ["shape", "notes", "typ
   answered, the owners those asked included (`null` for a host that publishes none), and `addons`, a
   hash of the asking organisation's addon definitions it read. A caller whose document of a service
   has another revision loads it again before it reads that service's types. On a host with dynamic
-  entities, and for an organisation that has some, there is a third member: `entities`, per
-  namespace, the revision of the organisation's dynamic entities as the engine accepted them
-  (`{ "analytics": "sha256:…" }`, the hash of their canonical `types` text, which the host
-  publishes). It is there whatever entity the request names, and absent for an organisation
-  without dynamic entities and on a host without a source.
+  entities, and for an organisation of which the engine accepted some, there is a third member:
+  `entities`, the revision of the organisation's dynamic entities as the engine accepted them,
+  under the namespace this host registered them for (`{ "analytics": "sha256:…" }`, the hash of
+  their canonical `types` text, which the host publishes). Only this host's are named, never an
+  owner's. It is there whatever entity the request names, and absent on a host without a source
+  and for an organisation of which no dynamic entity is accepted: one without a set, with an empty
+  one, or with one the engine left out whole. A caller that holds a set that is not empty reads the
+  absence as a change and loads the text again.
   `cache.dependsOn` lists the owner services the answer depends
   on, transitive ones included; `cache.complete` is false when something the answer would say is
   missing (an owner did not answer, a limit was hit, the answer was trimmed), and such an answer is
@@ -826,7 +829,7 @@ schema documents asks for the member rows with `include: ["shape", "notes", "typ
   collection whose element it is), `service` (the service that owns the entity) and
   `schemaRevision` (the revision of that service's schema document; absent when it publishes none).
   A dynamic entity is in no schema document: its reference carries `entitiesRevision` instead, the
-  `revision.entities` of its namespace, and its members stand in the organisation's dynamic entities.
+  `revision.entities` of this host, and its members stand in the organisation's dynamic entities.
   Its members are the entity's property list in that document, walked from the entity: a member
   whose leaf (arrays unwrapped) is an object has that entry's properties as members, unless the
   entry is already on the way from the entity; an item type's members are the paths below its

@@ -57,6 +57,18 @@ internal sealed class ProbeDynamicSource : IDynamicEntitySource
     /// <summary>What a read waits for before it answers, when it is to be held.</summary>
     public Task? Hold { get; set; }
 
+    /// <summary>What the read of one organisation's set waits for, where the organisations are to be held apart.</summary>
+    public Dictionary<Guid, Task> HoldFor { get; } = [];
+
+    /// <summary>What asking for a cache key throws, when it is to fail.</summary>
+    public Exception? FailKey { get; set; }
+
+    /// <summary>What asking for a cache key waits for before it answers, when it is to be held.</summary>
+    public Task? HoldKey { get; set; }
+
+    /// <summary>Whether a held call waits whatever its token says, as a source does that hands its token to nothing.</summary>
+    public bool Deaf { get; set; }
+
     public ProbeDynamicSource Define(Guid organisation, string key, string types = KpiTypes, string collection = Collection)
     {
         var storage = JsonNode.Parse(types)!.AsObject()
@@ -69,26 +81,39 @@ internal sealed class ProbeDynamicSource : IDynamicEntitySource
         return this;
     }
 
+    /// <summary>Hands the organisation another set as text, under the cache key and the storage it has: for a text no JSON node takes.</summary>
+    public void Replace(Guid organisation, string types)
+    {
+        lock (gate)
+            sets[organisation] = (sets[organisation].Key, new DynamicEntitySet(JsonSerializer.Deserialize<JsonElement>(types), sets[organisation].Set.Storage));
+    }
+
     public void Remove(Guid organisation)
     {
         lock (gate)
             sets.Remove(organisation);
     }
 
-    public ValueTask<string?> CacheKeyAsync(Guid organisation, CancellationToken cancellationToken)
+    public async ValueTask<string?> CacheKeyAsync(Guid organisation, CancellationToken cancellationToken)
     {
         Interlocked.Increment(ref Keys);
 
+        if (HoldKey is { } hold)
+            await hold.WaitAsync(Deaf ? CancellationToken.None : cancellationToken);
+
+        if (FailKey is { } failure)
+            throw failure;
+
         lock (gate)
-            return ValueTask.FromResult(sets.TryGetValue(organisation, out var defined) ? defined.Key : null);
+            return sets.TryGetValue(organisation, out var defined) ? defined.Key : null;
     }
 
     public async ValueTask<DynamicEntitySet> ReadAsync(Guid organisation, CancellationToken cancellationToken)
     {
         Interlocked.Increment(ref Reads);
 
-        if (Hold is { } hold)
-            await hold.WaitAsync(cancellationToken);
+        if ((HoldFor.GetValueOrDefault(organisation) ?? Hold) is { } hold)
+            await hold.WaitAsync(Deaf ? CancellationToken.None : cancellationToken);
 
         if (Fail is { } failure)
             throw failure;
@@ -337,7 +362,100 @@ public class DynamicEntityHostTests
         results[0]!["items"]!.AsArray().Should().ContainSingle().Which!["trips"]!.ToJsonString().Should().Be("4");
         results[1]!["items"]!.AsArray().Should().ContainSingle();
         results[2]!["errors"]![0]!["code"]!.GetValue<string>().Should().Be(Codes.UnknownEntity);
+        source.Keys.Should().Be(1, "a batch asks for the cache key once, not once a query");
         source.Reads.Should().Be(1);
+    }
+
+    /// <summary>
+    /// A source whose set changes between any two questions for its cache key: every question names
+    /// another key, and only the set read under the first has the member <c>note</c>.
+    /// </summary>
+    private sealed class ChangingSource : IDynamicEntitySource
+    {
+        public int Keys;
+
+        public ValueTask<string?> CacheKeyAsync(Guid organisation, CancellationToken cancellationToken) =>
+            ValueTask.FromResult<string?>("v" + Interlocked.Increment(ref Keys));
+
+        public ValueTask<DynamicEntitySet> ReadAsync(Guid organisation, CancellationToken cancellationToken)
+        {
+            var types = Volatile.Read(ref Keys) == 1
+                ? ProbeDynamicSource.KpiTypes.Replace("""{ "name": "day",""", """{ "name": "note", "storageName": "note", "kind": "string", "nullable": true }, { "name": "day",""", StringComparison.Ordinal)
+                : ProbeDynamicSource.KpiTypes;
+
+            return ValueTask.FromResult(new DynamicEntitySet(
+                JsonSerializer.Deserialize<JsonElement>(types),
+                new Dictionary<string, EntityStorage> { [ProbeDynamicSource.Kpi] = new(ProbeDynamicSource.Collection) }));
+        }
+    }
+
+    private const string ByNote = """{ "entityType": "probe.kpi_daily", "pipeline": [{ "match": { "note": { "eq": "late" } } }, { "page": { "limit": 1 } }] }""";
+
+    [Fact]
+    public async Task The_queries_of_a_batch_bind_against_the_set_as_the_batch_found_it_whatever_the_source_says_in_between()
+    {
+        var source = new ChangingSource();
+        using var host = new SampleHost(null, services => services.AddOxQLDynamicEntities("probe", _ => source));
+
+        var body = await Read(await host.Client().PostAsync("/OxQL/batch", SampleHost.Json($$"""{ "queries": [{{ByNote}}, {{ByNote}}, {{ByNote}}] }""")));
+
+        // A query that asked for the key again would bind against the set without the member and be refused for it.
+        body["results"]!.AsArray().Should().HaveCount(3).And.OnlyContain(result => result!["items"] != null, body.ToJsonString());
+        source.Keys.Should().Be(1);
+
+        // The next request is another request: it asks again and finds the set as it is by then.
+        var next = await Read(await host.Client().PostAsync("/OxQL/batch", SampleHost.Json($$"""{ "queries": [{{ByNote}}, {{ByNote}}] }""")));
+
+        next["results"]!.AsArray().Should().OnlyContain(result => result!["errors"]![0]!["code"]!.GetValue<string>() == Codes.UnknownPath);
+        source.Keys.Should().Be(2);
+    }
+
+    private sealed class FixedScope : OxQL.AspNetCore.Scope.IOxQLScopeProvider
+    {
+        public ValueTask<Guid?> OrganisationAsync(Microsoft.AspNetCore.Http.HttpContext? httpContext, CancellationToken cancellationToken) =>
+            ValueTask.FromResult<Guid?>(BindHost.Organisation);
+    }
+
+    [Theory]
+    [InlineData(false, 4)]
+    [InlineData(true, 4)]
+    [InlineData(true, 1)]
+    public async Task One_batch_asks_for_the_cache_key_once_on_the_public_and_on_the_internal_route(bool internalCall, int concurrency)
+    {
+        var source = new ChangingSource();
+        var options = BindHost.Options(configure =>
+        {
+            configure.Compat.Enabled = false;
+            configure.Execution.BatchConcurrency = concurrency;
+        });
+        var models = new StaticEntityModelProvider(BindHost.Probe);
+        var service = new OxQLQueryService(
+            new OxQL.Mongo.MongoQueryEngine(models, new OxQL.Tests.Execute.FakeAggregateRunner(), BindHost.Cursors, options),
+            new FixedScope(),
+            options,
+            models,
+            dynamicSource: source,
+            dynamicModels: new DynamicEntityModels(models, options, "probe"));
+        var batch = new OxQL.Core.Models.BatchRequest { Queries = [BindHost.Parse(ByNote), BindHost.Parse(ByNote), BindHost.Parse(ByNote)] };
+
+        var results = (await service.BatchAsync(batch, internalCall)).Should().BeOfType<OxQL.AspNetCore.Batch.BatchOutcome.Success>().Subject.Response.Results;
+
+        results.Should().HaveCount(3).And.OnlyContain(result => result!["items"] != null);
+        source.Keys.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task A_batch_whose_set_cannot_be_read_fails_each_of_its_queries_with_the_one_read()
+    {
+        var source = new ProbeDynamicSource { Fail = new InvalidDataException("definitions store down") }.Define(BindHost.Organisation, "v1");
+        using var host = source.Host();
+
+        var body = await Read(await host.Client().PostAsync("/OxQL/batch", SampleHost.Json($$"""{ "queries": [{{Kpis}}, {{Customers}}, {{Kpis}}] }""")));
+
+        body["results"]!.AsArray().Should().HaveCount(3).And.OnlyContain(result => result!["errors"]![0]!["code"]!.GetValue<string>() == Codes.InternalError, body.ToJsonString());
+        body.ToJsonString().Should().NotContain("definitions store down");
+        source.Keys.Should().Be(1);
+        source.Reads.Should().Be(1, "the later queries are not made to wait for a read that has failed once in this batch");
     }
 
     [Fact]
@@ -384,6 +502,100 @@ public class DynamicEntityHostTests
 
         theirs["valid"]!.GetValue<bool>().Should().BeTrue();
         theirs["revision"]!.AsObject().ContainsKey("entities").Should().BeFalse("an organisation without dynamic entities is answered as before there were any");
+    }
+
+    [Fact]
+    public async Task Explain_stops_naming_the_organisations_entities_once_none_is_accepted_any_more()
+    {
+        var source = new ProbeDynamicSource().Define(BindHost.Organisation, "v1");
+        using var host = source.Host();
+        var client = host.Client();
+
+        (await Read(await client.PostAsync("/OxQL/explain", SampleHost.Json(Customers))))["revision"]!["entities"]!["probe"]!.GetValue<string>()
+            .Should().Be(ProbeDynamicSource.RevisionOf());
+
+        // The organisation's only entity gets a member outside the subset: the set is still there, and nothing of it is accepted.
+        source.Define(BindHost.Organisation, "v2", ProbeDynamicSource.KpiTypes.Replace("\"kind\": \"long\"", "\"kind\": \"double\"", StringComparison.Ordinal));
+
+        var refused = await Read(await client.PostAsync("/OxQL/explain", SampleHost.Json(Customers)));
+
+        refused["valid"]!.GetValue<bool>().Should().BeTrue();
+        refused["revision"]!.AsObject().ContainsKey("entities").Should().BeFalse("a reader that holds a set reads the absence as a change and reads the set again");
+
+        source.Remove(BindHost.Organisation);
+
+        (await Read(await client.PostAsync("/OxQL/explain", SampleHost.Json(Customers))))["revision"]!.AsObject().ContainsKey("entities").Should().BeFalse();
+    }
+
+    private static string KpiTypesUnder(string @namespace) =>
+        ProbeDynamicSource.KpiTypes.Replace("\"probe.kpi_daily\"", $"\"{@namespace}.kpi_daily\"", StringComparison.Ordinal);
+
+    /// <summary>A host's own model with entities under two namespaces, which the model builder takes.</summary>
+    private static OxQL.Model.EntityModel TwoNamespaces()
+    {
+        const string Note = """
+            { "entity": true, "properties": [
+                { "name": "id", "kind": "guid", "nullable": false },
+                { "name": "organizationId", "kind": "guid", "nullable": false },
+                { "name": "text", "kind": "string", "nullable": true } ] }
+            """;
+
+        return DocumentModelBuilder.Build(
+            $$"""{ "schemaVersion": "1.1", "types": { "probe.note": {{Note}}, "zeta.note": {{Note}} } }""",
+            new DocumentModelOptions { Storage = new Dictionary<string, EntityStorage> { ["probe.note"] = new("notes"), ["zeta.note"] = new("zeta_notes") } });
+    }
+
+    [Fact]
+    public async Task Explain_names_the_organisations_entities_under_the_namespace_they_are_registered_for()
+    {
+        var source = new ProbeDynamicSource().Define(BindHost.Organisation, "v1", KpiTypesUnder("zeta"));
+        using var host = new SampleHost(null, services => services.AddOxQLDynamicEntities("zeta", _ => source)) { Model = TwoNamespaces() };
+        var client = host.Client();
+
+        // The pipeline enters an entity of the other namespace: the schema is named for that one, the dynamic entities for theirs.
+        var entered = await Read(await client.PostAsync("/OxQL/explain", SampleHost.Json("""{ "entityType": "probe.note", "pipeline": [] }""")));
+
+        entered["valid"]!.GetValue<bool>().Should().BeTrue(entered.ToJsonString());
+        entered["revision"]!["schema"]!.AsObject().Select(pair => pair.Key).Should().Equal("probe");
+        entered["revision"]!["entities"]!.AsObject().Select(pair => pair.Key).Should().Equal("zeta");
+
+        // A request that enters nothing is named for the host's own model, as it was before there were dynamic entities.
+        var unknown = await Read(await client.PostAsync("/OxQL/explain", SampleHost.Json("""{ "entityType": "zeta.nothing", "pipeline": [] }""")));
+
+        unknown["revision"]!["schema"]!.AsObject().Select(pair => pair.Key).Should().Equal("probe");
+        unknown["revision"]!["entities"]!.AsObject().Select(pair => pair.Key).Should().Equal("zeta");
+    }
+
+    [Fact]
+    public async Task A_host_without_entities_of_its_own_is_named_for_its_dynamic_ones()
+    {
+        var source = new ProbeDynamicSource().Define(BindHost.Organisation, "v1", KpiTypesUnder("zeta"));
+        using var host = new SampleHost(null, services => services.AddOxQLDynamicEntities("zeta", _ => source))
+        {
+            Model = DocumentModelBuilder.Build("""{ "schemaVersion": "1.1", "types": {} }"""),
+        };
+        var client = host.Client();
+
+        var entered = await Read(await client.PostAsync("/OxQL/explain", SampleHost.Json("""{ "entityType": "zeta.kpi_daily", "pipeline": [] }""")));
+        var unknown = await Read(await client.PostAsync("/OxQL/explain", SampleHost.Json("""{ "entityType": "zeta.nothing", "pipeline": [] }""")));
+
+        entered["valid"]!.GetValue<bool>().Should().BeTrue(entered.ToJsonString());
+
+        foreach (var body in new[] { entered, unknown })
+        {
+            body["revision"]!["schema"]!.AsObject().Select(pair => pair.Key).Should().Equal("zeta");
+            body["revision"]!["entities"]!.AsObject().Select(pair => pair.Key).Should().Equal("zeta");
+        }
+    }
+
+    [Fact]
+    public void A_host_whose_own_entities_are_under_another_namespace_than_its_dynamic_ones_refuses_to_start()
+    {
+        using var host = new SampleHost(null, services => services.AddOxQLDynamicEntities("zeta", _ => new ProbeDynamicSource()));
+
+        var act = () => host.CreateClient();
+
+        act.Should().Throw<InvalidOperationException>().WithMessage("*dynamic entities are registered under the namespace 'zeta'*'probe'*");
     }
 
     [Fact]
@@ -437,6 +649,92 @@ public class DynamicEntityHostTests
 
         (await client.PostAsync(Query, SampleHost.Json(Kpis))).StatusCode.Should().Be(HttpStatusCode.OK);
         source.Reads.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task A_source_that_cannot_name_its_cache_key_is_a_coded_500_and_the_next_request_asks_again()
+    {
+        var source = new ProbeDynamicSource { FailKey = new InvalidDataException("definitions store down") }.Define(BindHost.Organisation, "v1");
+        using var host = source.Host();
+        var client = host.Client();
+
+        var failed = await client.PostAsync(Query, SampleHost.Json(Customers));
+
+        failed.StatusCode.Should().Be(HttpStatusCode.InternalServerError, "the model of the organisation's request is not known, whichever entity it names");
+        (await Read(failed))["errors"]![0]!["code"]!.GetValue<string>().Should().Be(Codes.InternalError);
+        (await failed.Content.ReadAsStringAsync()).Should().NotContain("definitions store down");
+        source.Reads.Should().Be(0);
+
+        source.FailKey = null;
+
+        (await client.PostAsync(Query, SampleHost.Json(Kpis))).StatusCode.Should().Be(HttpStatusCode.OK);
+        source.Keys.Should().Be(2);
+        source.Reads.Should().Be(1);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task A_source_that_does_not_answer_is_a_coded_500_once_its_time_is_up(bool key, bool deaf)
+    {
+        var never = new TaskCompletionSource();
+        var source = new ProbeDynamicSource { Deaf = deaf }.Define(BindHost.Organisation, "v1");
+
+        if (key)
+            source.HoldKey = never.Task;
+        else
+            source.Hold = never.Task;
+
+        using var host = source.Host(options => options.Dynamic.ReadTimeoutMs = 200);
+        var client = host.Client();
+
+        // The request names an entity of the host's own: it waits for the organisation's model all the same, and no longer than the host says.
+        var failed = await client.PostAsync(Query, SampleHost.Json(Customers)).WaitAsync(TimeSpan.FromSeconds(60));
+
+        failed.StatusCode.Should().Be(HttpStatusCode.InternalServerError);
+        (await Read(failed))["errors"]![0]!["code"]!.GetValue<string>().Should().Be(Codes.InternalError);
+
+        source.Hold = source.HoldKey = null;
+
+        (await client.PostAsync(Query, SampleHost.Json(Kpis))).StatusCode.Should().Be(HttpStatusCode.OK, "nothing is kept of a read that was given up");
+    }
+
+    [Fact]
+    public async Task An_organisation_with_an_entry_the_json_reader_refuses_keeps_the_hosts_entities_and_its_other_ones()
+    {
+        // Half of a surrogate pair in a description: the entry is left out, and the organisation's requests are answered.
+        var types = "{ \"probe.kpi_broken\": { \"description\": \"\\ud800\", \"entity\": true, \"properties\": [] }," + ProbeDynamicSource.KpiTypes.TrimStart()[1..];
+        var source = new ProbeDynamicSource().Define(BindHost.Organisation, "v1");
+
+        source.Replace(BindHost.Organisation, types);
+
+        using var host = source.Host();
+        var client = host.Client();
+
+        (await client.PostAsync(Query, SampleHost.Json(Customers))).StatusCode.Should().Be(HttpStatusCode.OK);
+        (await client.PostAsync(Query, SampleHost.Json(Kpis))).StatusCode.Should().Be(HttpStatusCode.OK);
+        (await client.PostAsync(Query, SampleHost.Json("""{ "entityType": "probe.kpi_broken", "pipeline": [] }"""))).StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        source.Reads.Should().Be(1);
+        host.Logs.Entries.Should().Contain(entry => entry.Category == typeof(DynamicEntityModels).FullName && entry.Message.Contains("dynamic-member-invalid probe.kpi_broken"));
+    }
+
+    [Fact]
+    public async Task A_member_stored_under_a_name_of_the_compilers_own_never_reaches_a_pipeline()
+    {
+        // An unwind keeps the element's index under '__oxIx0' while it runs and unsets it: a stored member of that name would be lost on the way.
+        var source = new ProbeDynamicSource().Define(BindHost.Organisation, "v1", ProbeDynamicSource.KpiTypes.Replace(
+            """{ "name": "day",""",
+            """{ "name": "position", "storageName": "__oxIx0", "kind": "long", "nullable": true }, { "name": "tags", "storageName": "tags", "kind": "array", "of": { "kind": "string" }, "nullable": true }, { "name": "day",""",
+            StringComparison.Ordinal));
+        using var host = source.Host();
+
+        var response = await host.Client().PostAsync(Query, SampleHost.Json(
+            """{ "entityType": "probe.kpi_daily", "pipeline": [{ "unwind": { "path": "tags", "as": "tag" } }, { "project": { "position": 1, "tag": 1 } }, { "page": { "limit": 5 } }] }"""));
+
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await Read(response))["errors"]![0]!["code"]!.GetValue<string>().Should().Be(Codes.UnknownEntity);
+        host.Runner.Calls.Should().BeEmpty();
     }
 
     [Theory]
@@ -577,6 +875,116 @@ public class DynamicEntityModelsTests
     }
 
     [Fact]
+    public async Task The_requests_that_waited_for_a_read_that_failed_fail_with_it_and_nobody_reads_again_for_them()
+    {
+        var release = new TaskCompletionSource();
+        var failure = new InvalidDataException("down");
+        var source = new ProbeDynamicSource { Hold = release.Task, Fail = failure }.Define(First, "v1");
+        var models = Models();
+
+        var asking = Enumerable.Range(0, 10).Select(_ => models.ForAsync(source, First, default).AsTask()).ToList();
+
+        release.SetResult();
+
+        foreach (var asked in asking)
+            (await ((Func<Task>)(() => asked)).Should().ThrowAsync<InvalidDataException>()).Which.Should().BeSameAs(failure);
+
+        source.Reads.Should().Be(1, "ten requests asked while one read ran");
+
+        // Nothing is kept of the failure: the next request reads again.
+        source.Fail = null;
+
+        (await models.ForAsync(source, First, default)).Should().NotBeNull();
+        source.Reads.Should().Be(2);
+    }
+
+    private static DynamicEntityModels Within(int milliseconds) =>
+        new(new StaticEntityModelProvider(BindHost.Probe), BindHost.Options(options => options.Dynamic.ReadTimeoutMs = milliseconds), "probe");
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_read_the_source_does_not_answer_in_time_fails_the_request_and_the_ones_that_waited(bool deaf)
+    {
+        var never = new TaskCompletionSource();
+        var source = new ProbeDynamicSource { Hold = never.Task, Deaf = deaf }.Define(First, "v1");
+        var models = Within(150);
+
+        var asking = Enumerable.Range(0, 5).Select(_ => models.ForAsync(source, First, default).AsTask()).ToList();
+
+        foreach (var asked in asking)
+            (await ((Func<Task>)(() => asked.WaitAsync(TimeSpan.FromSeconds(60)))).Should().ThrowAsync<TimeoutException>())
+                .WithMessage("*did not answer with the set within 150 ms*OxQL:Dynamic:ReadTimeoutMs*");
+
+        source.Reads.Should().Be(1);
+
+        source.Hold = null;
+
+        (await models.ForAsync(source, First, default)).Should().NotBeNull("the next request reads again");
+        source.Reads.Should().Be(2);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_cache_key_the_source_does_not_name_in_time_fails_the_request(bool deaf)
+    {
+        var never = new TaskCompletionSource();
+        var source = new ProbeDynamicSource { HoldKey = never.Task, Deaf = deaf }.Define(First, "v1");
+
+        (await ((Func<Task>)(() => Within(150).ForAsync(source, First, default).AsTask().WaitAsync(TimeSpan.FromSeconds(60)))).Should().ThrowAsync<TimeoutException>())
+            .WithMessage("*did not answer for the cache key within 150 ms*");
+        source.Reads.Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public async Task A_host_that_sets_no_deadline_waits_for_its_source(int milliseconds)
+    {
+        var release = new TaskCompletionSource();
+        var source = new ProbeDynamicSource { Hold = release.Task, HoldKey = release.Task }.Define(First, "v1");
+
+        var asking = Within(milliseconds).ForAsync(source, First, default).AsTask();
+
+        await Task.Delay(300);
+        asking.IsCompleted.Should().BeFalse();
+        release.SetResult();
+
+        (await asking)!.Entities.Should().Equal(ProbeDynamicSource.Kpi);
+    }
+
+    [Fact]
+    public async Task A_caller_that_gives_up_ends_its_request_whatever_the_source_does_with_its_token()
+    {
+        var never = new TaskCompletionSource();
+        var source = new ProbeDynamicSource { Hold = never.Task, Deaf = true }.Define(First, "v1");
+        using var givenUp = new CancellationTokenSource();
+
+        var asking = Models().ForAsync(source, First, givenUp.Token).AsTask();
+
+        givenUp.Cancel();
+
+        await ((Func<Task>)(() => asking.WaitAsync(TimeSpan.FromSeconds(60)))).Should().ThrowAsync<OperationCanceledException>();
+    }
+
+    [Fact]
+    public async Task A_cache_key_that_cannot_be_named_fails_the_request_and_nothing_is_kept()
+    {
+        var source = new ProbeDynamicSource { FailKey = new InvalidDataException("down") }.Define(First, "v1");
+        var models = Models();
+
+        await ((Func<Task>)(() => models.ForAsync(source, First, default).AsTask())).Should().ThrowAsync<InvalidDataException>();
+        source.Reads.Should().Be(0);
+
+        source.FailKey = null;
+
+        (await models.ForAsync(source, First, default)).Should().NotBeNull();
+        source.Keys.Should().Be(2);
+        source.Reads.Should().Be(1);
+    }
+
+    [Fact]
     public async Task A_read_that_fails_is_not_kept()
     {
         var source = new ProbeDynamicSource { Fail = new InvalidDataException("down") }.Define(First, "v1");
@@ -609,6 +1017,113 @@ public class DynamicEntityModelsTests
 
         await models.ForAsync(source, Second, default);
         source.Reads.Should().Be(4, "the second was dropped for the third");
+    }
+
+    [Fact]
+    public async Task An_organisation_whose_set_is_being_read_keeps_its_place_whoever_else_asks()
+    {
+        var first = new TaskCompletionSource();
+        var second = new TaskCompletionSource();
+        var source = new ProbeDynamicSource().Define(First, "v1").Define(Second, "v1");
+        var models = Models(cached: 1);
+
+        source.HoldFor[First] = first.Task;
+        source.HoldFor[Second] = second.Task;
+
+        var one = models.ForAsync(source, First, default).AsTask();
+        var other = models.ForAsync(source, Second, default).AsTask();
+        var again = models.ForAsync(source, First, default).AsTask();
+
+        source.Reads.Should().Be(2, "two organisations asked: the first one's read was not dropped for the second, so its next request waits for it");
+
+        first.SetResult();
+
+        (await again).Should().BeSameAs(await one);
+
+        second.SetResult();
+
+        var kept = await other;
+
+        // Both reads have ended, and the host is back at the one organisation it keeps: the one read last.
+        source.HoldFor.Clear();
+
+        (await models.ForAsync(source, Second, default)).Should().BeSameAs(kept);
+        source.Reads.Should().Be(2);
+
+        await models.ForAsync(source, First, default);
+        source.Reads.Should().Be(3, "the first was dropped once the second had been read");
+    }
+
+    [Fact]
+    public async Task More_organisations_than_the_host_keeps_are_each_answered_with_their_own_set()
+    {
+        var organisations = Enumerable.Range(1, 12).Select(index => new Guid(index, 0, 0, new byte[8])).ToList();
+        var source = new ProbeDynamicSource();
+        var models = Models(cached: 3);
+
+        foreach (var organisation in organisations)
+            source.Define(organisation, "v1", collection: "kpi_" + organisation.ToString("N")[..8]);
+
+        for (var round = 0; round < 3; round++)
+        {
+            var compositions = await Task.WhenAll(organisations.Select(organisation => models.ForAsync(source, organisation, default).AsTask()));
+
+            compositions.Select(composition => composition!.Model.Entities[ProbeDynamicSource.Kpi].Collection)
+                .Should().Equal(organisations.Select(organisation => "kpi_" + organisation.ToString("N")[..8]));
+        }
+
+        source.Reads.Should().BeInRange(12, 36, "an organisation the host dropped is read again, and none is read twice at once");
+    }
+
+    [Fact]
+    public async Task A_host_checks_a_set_when_it_is_saved_against_what_its_requests_would_accept()
+    {
+        var set = new DynamicEntitySet(
+            JsonSerializer.Deserialize<JsonElement>(ProbeDynamicSource.KpiTypes),
+            new Dictionary<string, EntityStorage> { [ProbeDynamicSource.Kpi] = new(ProbeDynamicSource.Collection) });
+        var source = new ProbeDynamicSource().Define(First, "v1");
+        var models = Models();
+
+        var saved = models.Compose(set);
+
+        saved.Findings.Should().BeEmpty();
+        saved.Namespace.Should().Be("probe");
+        saved.Entities.Should().Equal(ProbeDynamicSource.Kpi);
+        source.Keys.Should().Be(0, "nothing is read from a source");
+
+        var asked = (await models.ForAsync(source, First, default))!;
+
+        asked.Should().NotBeSameAs(saved, "nothing is kept of a set that was only checked");
+        asked.Types.Should().Be(saved.Types);
+        asked.Revision.Should().Be(saved.Revision);
+
+        // The limits are the host's own, not the composer's defaults.
+        var narrow = new DynamicEntityModels(new StaticEntityModelProvider(BindHost.Probe), BindHost.Options(options => options.Dynamic.MaxPaths = 3), "probe");
+
+        narrow.Compose(set).Findings.Should().ContainSingle().Which.Should().Match<OxQL.Model.BuildFinding>(finding =>
+            finding.Code == OxQL.Model.BuildCodes.DynamicLimitExceeded && finding.Detail == "paths");
+    }
+
+    [Fact]
+    public async Task A_host_whose_own_entities_are_under_another_namespace_is_refused_before_a_set_is_read()
+    {
+        var models = new DynamicEntityModels(new StaticEntityModelProvider(BindHost.Probe), BindHost.Options(), "zeta");
+        var source = new ProbeDynamicSource().Define(First, "v1");
+        var set = new DynamicEntitySet(JsonSerializer.Deserialize<JsonElement>("{}"), new Dictionary<string, EntityStorage>());
+
+        models.Invoking(dynamic => dynamic.Verify()).Should().Throw<InvalidOperationException>().WithMessage("*'zeta'*'probe'*AddOxQLDynamicEntities*");
+        models.Invoking(dynamic => dynamic.Compose(set)).Should().Throw<InvalidOperationException>();
+        await ((Func<Task>)(() => models.ForAsync(source, First, default).AsTask())).Should().ThrowAsync<InvalidOperationException>();
+        source.Keys.Should().Be(0);
+    }
+
+    [Fact]
+    public void A_host_without_entities_of_its_own_names_the_namespace_of_its_dynamic_ones_itself()
+    {
+        var empty = new StaticEntityModelProvider(DocumentModelBuilder.Build("""{ "schemaVersion": "1.1", "types": {} }"""));
+
+        new DynamicEntityModels(empty, BindHost.Options(), "zeta").Invoking(dynamic => dynamic.Verify()).Should().NotThrow();
+        Models().Invoking(dynamic => dynamic.Verify()).Should().NotThrow();
     }
 
     [Fact]

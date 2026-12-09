@@ -18,6 +18,12 @@ public static class WireNames
     /// <summary>The element name the driver stores a document key under.</summary>
     public const string IdStorage = "_id";
 
+    /// <summary>
+    /// The prefix of every field the compiler adds to a row for its own use and removes again. No
+    /// caller's alias starts with it, and no member an organisation defines is stored under a name that does.
+    /// </summary>
+    public const string CompilerPrefix = "__";
+
     /// <summary>The wire name of the addon bag on an extendable entity.</summary>
     public const string AddonWire = "addon";
 

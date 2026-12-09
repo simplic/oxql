@@ -58,6 +58,7 @@ public static class ServiceCollectionExtensions
         services.TryAddEnumerable(ServiceDescriptor.Transient<Microsoft.AspNetCore.Mvc.ApiExplorer.IApiDescriptionProvider, OpenApi.OxQLApiDescriptionProvider>());
         services.AddHostedService<RemoteReferenceValidationStarter>();
         services.AddTransient<IStartupFilter, ScopeProviderStartupFilter>();
+        services.AddTransient<IStartupFilter, DynamicNamespaceStartupFilter>();
         services.AddTransient<IStartupFilter, RemoteReferenceStartupFilter>();
 
         services.AddOptions<Microsoft.AspNetCore.Mvc.JsonOptions>()
@@ -114,7 +115,9 @@ public static class ServiceCollectionExtensions
     /// Registers the host's dynamic entities: entities it defines at runtime, per organisation, which a
     /// contract 2 request queries like the ones the host declares in code. <typeparamref name="TSource"/>
     /// is resolved per request; <paramref name="namespace"/> is the first segment of every dynamic
-    /// entity's id, the host's OxQL namespace. The bounds are the <c>OxQL:Dynamic</c> options.
+    /// entity's id, the host's OxQL namespace: the one its own entities are under, where it has any.
+    /// A host whose own entities are all under another namespace does not start. The bounds are the
+    /// <c>OxQL:Dynamic</c> options.
     /// </summary>
     /// <exception cref="ArgumentException"><paramref name="namespace"/> is not the first segment of an entity id.</exception>
     public static IServiceCollection AddOxQLDynamicEntities<TSource>(this IServiceCollection services, string @namespace)
@@ -153,6 +156,34 @@ public static class ServiceCollectionExtensions
             provider.GetService<Microsoft.Extensions.Logging.ILogger<Dynamic.DynamicEntityModels>>()));
 
         return services;
+    }
+
+    /// <summary>
+    /// Refuses to start when the host's dynamic entities are registered under a namespace none of its
+    /// own entities is under. A host whose model is not built when it starts is told by
+    /// <see cref="Dynamic.DynamicEntityModels"/> itself, before the first set is composed.
+    /// </summary>
+    private sealed class DynamicNamespaceStartupFilter(IServiceProvider provider) : IStartupFilter
+    {
+        public Action<Microsoft.AspNetCore.Builder.IApplicationBuilder> Configure(Action<Microsoft.AspNetCore.Builder.IApplicationBuilder> next)
+        {
+            if (provider.GetService<Dynamic.DynamicEntityModels>() is not { } dynamic)
+                return next;
+
+            try
+            {
+                _ = provider.GetRequiredService<Core.Engine.IEntityModelProvider>().Model;
+            }
+            catch (InvalidOperationException)
+            {
+                // The model is not built yet: the check runs before the first set is composed.
+                return next;
+            }
+
+            dynamic.Verify();
+
+            return next;
+        }
     }
 
     /// <summary>Refuses to start when no scope provider is registered.</summary>

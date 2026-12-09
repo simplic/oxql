@@ -25,6 +25,7 @@ public sealed record KpiRow(
     decimal? Revenue,
     bool? Closed,
     DateTime Day,
+    DateOnly? Booked,
     Guid? VehicleId,
     KpiRoute? Route,
     IReadOnlyList<string>? Tags,
@@ -61,6 +62,9 @@ public static class KpiCorpus
     /// <summary>A whole number no IEEE double holds: the wire carries every digit of a long.</summary>
     public const long BeyondDouble = 9007199254740993;
 
+    /// <summary>The first of the twenty days a row is booked on; several rows share each.</summary>
+    public static readonly DateOnly FirstBooking = new(2026, 3, 1);
+
     private static readonly string[] Cities = ["Berlin", "Hamburg", "Kassel", "Ulm"];
     private static readonly string[] TagPool = ["cold", "express", "bulk"];
     private static readonly string[] Regions = ["north", "south", "west"];
@@ -93,6 +97,7 @@ public static class KpiCorpus
         Leave(n % 10 == 7, "route");
         Leave(n % 6 == 5, "tags");
         Leave(n % 7 == 6, "legs");
+        Leave(n % 13 == 12, "booked");
         Leave(org != Org.B, "region");
 
         return new KpiRow(
@@ -104,6 +109,7 @@ public static class KpiCorpus
             Revenue: n % 8 == 3 ? null : n * 13 % 40 + n % 4 * 0.25m,
             Closed: n % 5 == 4 ? null : n % 2 == 0,
             Day: new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddDays(n * 17 % 90).AddHours(n % 3 * 6),
+            Booked: n % 13 is 12 or 6 ? null : FirstBooking.AddDays(n * 7 % 20),
             VehicleId: n % 4 == 3 ? null : Vehicle(org, n % 6 + 1),
             Route: n % 10 == 7 ? null : new KpiRoute(Cities[n % 4], n % 5, 48 + n * 0.01m, 11.5m),
             Tags: n % 6 == 5 ? null : n % 6 == 4 ? [] : TagPool.Where((_, bit) => ((n % 7 + 1) & (1 << bit)) != 0).ToList(),
@@ -123,6 +129,7 @@ public static class KpiCorpus
               { "name": "revenue", "storageName": "revenue", "kind": "decimal", "nullable": true },
               { "name": "closed", "storageName": "closed", "kind": "bool", "nullable": true },
               { "name": "day", "storageName": "day", "kind": "dateTime", "nullable": false },
+              { "name": "booked", "storageName": "booked_on", "kind": "date", "nullable": true },
               { "name": "vehicleId", "storageName": "vehicle", "kind": "guid", "nullable": true },
               { "name": "route", "storageName": "route", "kind": "object", "type": "#/types/t_kpiRoute", "nullable": true },
               { "name": "tags", "storageName": "tags", "kind": "array", "of": { "kind": "string" }, "nullable": true },
@@ -193,7 +200,10 @@ public static class KpiCorpus
 
     // ── storage ─────────────────────────────────────────────────────────────────────────────
 
-    /// <summary>The document a host stores for a row: storage names, standard GUIDs, Int64, Decimal128, BSON dates.</summary>
+    /// <summary>
+    /// The document a host stores for a row: storage names, standard GUIDs, Int64, Decimal128, BSON dates,
+    /// and a day as the BSON date of its midnight in UTC.
+    /// </summary>
     public static BsonDocument Document(KpiRow row) => Document(row, row.Org.Id());
 
     /// <summary>The same document under another organisation: the rows a case writes for an organisation of its own.</summary>
@@ -216,6 +226,7 @@ public static class KpiCorpus
         Put("revenue", "revenue", row.Revenue is { } revenue ? new BsonDecimal128(revenue) : null);
         Put("closed", "closed", row.Closed is { } closed ? (BsonValue)closed : null);
         document["day"] = new BsonDateTime(row.Day);
+        Put("booked", "booked_on", row.Booked is { } booked ? Midnight(booked) : null);
         Put("vehicleId", "vehicle", row.VehicleId is { } vehicle ? Binary(vehicle) : null);
         Put("route", "route", row.Route is { } route
             ? new BsonDocument
@@ -246,10 +257,16 @@ public static class KpiCorpus
 
     private static BsonBinaryData Binary(Guid value) => new(value, GuidRepresentation.Standard);
 
+    /// <summary>A day as a host stores a <c>date</c> member: the BSON date of 00:00:00.000 UTC of that day.</summary>
+    public static BsonDateTime Midnight(DateOnly day) => new(day.ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc));
+
     // ── the wire ────────────────────────────────────────────────────────────────────────────
 
     /// <summary>A decimal as contract 2 writes it: every digit, no exponent, no trailing fractional zeros.</summary>
     public static string Digits(decimal value) => value.ToString("0.############################", CultureInfo.InvariantCulture);
+
+    /// <summary>A day as contract 2 writes it and takes it as an operand.</summary>
+    public static string Day(DateOnly value) => value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
     /// <summary>An instant as contract 2 writes it.</summary>
     public static string Instant(DateTime value) => value.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
@@ -277,6 +294,7 @@ public static class KpiCorpus
         Put("revenue", row.Revenue is { } revenue ? Number(Digits(revenue)) : null);
         Put("closed", row.Closed is { } closed ? closed : null);
         wire["day"] = Instant(row.Day);
+        Put("booked", row.Booked is { } booked ? Day(booked) : null);
         Put("vehicleId", row.VehicleId?.Wire());
         Put("route", row.Route is { } route
             ? new JsonObject

@@ -13,12 +13,19 @@ public interface IDynamicEntitySource
 {
     /// <summary>
     /// A value that is the same for as long as the organisation's set is, and another one after
-    /// any change to it; null when the organisation has no dynamic entity. Read on every request,
-    /// so it has to be cheap. It keys the composed model and is never published.
+    /// any change to it; null when the organisation has no dynamic entity. Read once on every
+    /// request (a batch is one), so it has to be cheap. It keys the composed model and is never
+    /// published. The token ends when the caller gives up or the host's deadline for its source
+    /// has passed (<c>OxQL:Dynamic:ReadTimeoutMs</c>); what this throws fails the request.
     /// </summary>
     ValueTask<string?> CacheKeyAsync(Guid organisation, CancellationToken cancellationToken);
 
-    /// <summary>The organisation's set. Read once per value of <see cref="CacheKeyAsync"/>.</summary>
+    /// <summary>
+    /// The organisation's set. Read once per value of <see cref="CacheKeyAsync"/>, by one request
+    /// however many arrive together. The token ends when that request's caller gives up or the
+    /// host's deadline for its source has passed; what this throws fails that request and the ones
+    /// that waited for it, and the next request reads again.
+    /// </summary>
     ValueTask<DynamicEntitySet> ReadAsync(Guid organisation, CancellationToken cancellationToken);
 }
 

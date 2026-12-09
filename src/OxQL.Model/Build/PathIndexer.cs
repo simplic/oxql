@@ -28,9 +28,16 @@ internal static class PathIndexer
     /// <summary>The wire segment standing for any dictionary key.</summary>
     public const string KeySegment = "*";
 
-    public static void Index(EntityDef entity, ICollection<BuildFinding> findings)
+    public static void Index(EntityDef entity, ICollection<BuildFinding> findings) => Index(entity, findings, MaxPaths);
+
+    /// <summary>
+    /// The index of an entity that may have at most <paramref name="maxPaths"/> paths: the walk stops
+    /// there with the finding of a full index, so an entity nobody has measured (one an organisation
+    /// defined) costs no more than the paths it may have before it is refused.
+    /// </summary>
+    public static void Index(EntityDef entity, ICollection<BuildFinding> findings, int maxPaths)
     {
-        var context = new Context(entity, findings);
+        var context = new Context(entity, findings, Math.Clamp(maxPaths, 1, MaxPaths));
 
         context.WalkMembers(entity.Root, wirePrefix: null, storagePrefix: "", depth: 0, ancestors: 0, [entity.Root]);
 
@@ -38,7 +45,7 @@ internal static class PathIndexer
         entity.PathIndex = context.Index;
     }
 
-    private sealed class Context(EntityDef entity, ICollection<BuildFinding> findings)
+    private sealed class Context(EntityDef entity, ICollection<BuildFinding> findings, int maxPaths)
     {
         public readonly List<PathDef> Paths = [];
         public readonly Dictionary<string, PathDef> Index = new(StringComparer.Ordinal);
@@ -122,14 +129,14 @@ internal static class PathIndexer
         /// <summary>Whether the index has reached its ceiling; says so once, at the first path it leaves out.</summary>
         private bool Full(string wire)
         {
-            if (Paths.Count < MaxPaths)
+            if (Paths.Count < maxPaths)
                 return false;
 
             if (!full)
                 findings.Add(new BuildFinding(
                     BuildCodes.PathDepthExceeded,
                     $"{entity.Id}#{wire}",
-                    $"The entity has more than {MaxPaths} paths, so this one and every path the walk had not reached yet are not described.",
+                    $"The entity has more than {maxPaths} paths, so this one and every path the walk had not reached yet are not described.",
                     "path-count"));
 
             full = true;

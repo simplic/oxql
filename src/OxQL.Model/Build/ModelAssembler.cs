@@ -93,9 +93,12 @@ internal static class ModelAssembler
     }
 
     /// <summary>What one entity is described by once its type graph stands: its path index, its key and its display path.</summary>
-    public static void Index(EntityDef entity, List<BuildFinding> findings)
+    public static void Index(EntityDef entity, List<BuildFinding> findings) => Index(entity, findings, PathIndexer.MaxPaths);
+
+    /// <summary>The same for an entity that may have at most <paramref name="maxPaths"/> paths: the walk stops there with a finding.</summary>
+    public static void Index(EntityDef entity, List<BuildFinding> findings, int maxPaths)
     {
-        PathIndexer.Index(entity, findings);
+        PathIndexer.Index(entity, findings, maxPaths);
 
         entity.Key = entity.Paths.FirstOrDefault(path => path.Depth == 0 && path.Storage == WireNames.IdStorage);
         entity.Display = DisplayOf(entity);

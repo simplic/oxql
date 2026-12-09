@@ -430,7 +430,10 @@ public sealed partial class MongoQueryEngine
         // This host's document, and each owner's as its answer named it (its own owners' among them).
         var schema = new SortedDictionary<string, string?>(StringComparer.Ordinal);
 
-        var host = draft.Host ?? ModelOf(draft.Context).Entities.Values.FirstOrDefault()?.Namespace;
+        // The service this host is: the namespace of the entity entered, else of the host's own entities; of its dynamic ones only where it has none of its own.
+        var host = draft.Host
+            ?? models.Model.Entities.Values.FirstOrDefault()?.Namespace
+            ?? ModelOf(draft.Context).Entities.Values.FirstOrDefault()?.Namespace;
 
         if (host is not null)
             schema[host] = models.SchemaRevision;
@@ -443,9 +446,9 @@ public sealed partial class MongoQueryEngine
         {
             Schema = schema,
             Addons = draft.Types.AddonRevision(),
-            // The dynamic entities are this host's and the asking organisation's: named where it has any.
-            Entities = host is not null && draft.Context.Dynamic is { Entities.Count: > 0 } dynamic
-                ? new Dictionary<string, string>(StringComparer.Ordinal) { [host] = dynamic.Revision }
+            // The dynamic entities are this host's and the asking organisation's: named where it has any, under the namespace they are registered for.
+            Entities = draft.Context.Dynamic is { Entities.Count: > 0 } dynamic
+                ? new Dictionary<string, string>(StringComparer.Ordinal) { [dynamic.Namespace] = dynamic.Revision }
                 : null,
         };
         var engine = new ExplainEngine

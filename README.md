@@ -81,7 +81,7 @@ app.MapOxQLStudio();
 | `IEntityModelProvider` (`OxQL.Core.Engine`) | the host, optionally | The model the engine binds against. Default: `LazyEntityModelProvider` over the scanned assemblies, built on the first request. `ClrModelBuilder` must run after every serializer and class-map registration, never during `ConfigureServices`: the driver freezes a type's serializer on first lookup. A provider may say what its build left (`Degraded`: `true` after a failed build, `false` for the model the host meant to build, also one without entities); health publishes it as `model.degraded`, and a provider that does not say is not degraded, with or without entities. |
 | `IRemoteQueryClient` (`OxQL.Core.Engine`) | the host, when entities reference entities of other services | `BatchAsync(serviceKey, BatchRequest, budget, ct)` sends a batch to the owner's internal batch route, `IsConfigured` says whether the host knows the service, `IsReachableAsync` feeds `/health`. `ExplainBatchAsync(serviceKey, ExplainBatchRequest, budget, ct)` sends what one round of an explain asks one owner (its checks, with the time and owner calls left) as one call to the owner's internal explain, for explain's remote check and its catalog entries of the owner's entities; its default asks check by check through `ExplainAsync(serviceKey, ExplainRequest, budget, ct)`, whose default answers `null` (the parts are noted `REMOTE_UNCHECKED`). A client that also implements `IRemoteOwnerInfo` reports what each owner's shallow health said (engine version and contract, `maxBatchQueries`), from which the engine splits batches, health says whether the owner is usable, and explain judges a join whose owner no check asked: with facts that name contract 2 the owner is taken to answer, and while the client has no facts of that owner (its health was not read within the slice of time the read has) the join is noted `REMOTE_UNCHECKED` (`reason: "unknown"`) and `executable` is `unknown`. A client that does not implement it keeps no facts: health leaves `usable` out, batches are split at this host's own cap, and explain answers such a join without a note, `executable` being what the rest of the request makes it. A client that also implements `IRemoteSchemaSource` (`SchemaEntitiesAsync(serviceKey, knownRevision, ct)`: one conditional `GET` of the owner's schema document, answering the ids the owner publishes and the document's revision) lets the host check the targets of its declared remote references against their owners in the background; without it they stay not validated. Without a client every remote resolve is refused with 422 `RESOLVE_UNAVAILABLE`. The service key is the target entity's namespace (`vehicle` of `vehicle.vehicle`). |
 | `IOxQLQueryService` (`OxQL.AspNetCore`) | the engine; called by the host's internal routes | `BatchAsync(batch, internalCall: true, ct)` and `ExplainBatchAsync(batch, ct)` run a batch or the checks of one explain round as an owner call: only they (and `ExplainAsync(request, internalCall: true, ct)`, one check) admit the keyed fetch's `keyedBy`. A host that serves other services' remote resolves routes its internal batch and explain routes through them; implementers and fakes of the interface add the overloads they are called with. |
-| `IDynamicEntitySource` (`OxQL.Model.Dynamic`) | the host, when it has entities its users define at runtime | The organisation's dynamic entities: a cheap cache key on every contract 2 request, the set when the key changes. Registered with `AddOxQLDynamicEntities`; see [Dynamic entities](#dynamic-entities). Without one the host has the entities of its model and no other. |
+| `IDynamicEntitySource` (`OxQL.Model.Dynamic`) | the host, when it has entities its users define at runtime | The organisation's dynamic entities: a cheap cache key once on every contract 2 request, the set when the key changes. Registered with `AddOxQLDynamicEntities`; see [Dynamic entities](#dynamic-entities). Without one the host has the entities of its model and no other. |
 | `IAddonDefinitionSource` (`OxQL.Model.Addon`) | the host, when entities are extendable | An organisation's addon definitions per entity, read per request. Default: `EmptyAddonDefinitionSource` (every addon key is `unknown`: projectable, never filterable). A source that reads a database implements `IReportingAddonDefinitionSource` and says each wait to the call's `AddonReadReport`, so a request's timing counts it as database time (`db.list[]`, `kind: "addon"`) and not as the host's own. |
 
 ## The entity model
@@ -184,20 +184,34 @@ builder.Services.AddOxQLDynamicEntities<MyDynamicEntitySource>("analytics");    
 // or: builder.Services.AddOxQLDynamicEntities("analytics", services => new MyDynamicEntitySource(…));
 ```
 
+A host's dynamic entities are under the namespace of its own entities. A host that has entities of
+its own and none under the namespace it registers here does not start (where its model is built
+only after the start, its contract 2 requests are answered 500 `INTERNAL_ERROR` instead and the
+log says why); a host without entities of its own names the namespace itself.
+
 The host implements `IDynamicEntitySource` (`OxQL.Model.Dynamic`):
 
 | member | when it is called | what it answers |
 |---|---|---|
-| `CacheKeyAsync(organisation, ct)` | on every contract 2 request of an organisation | a text that changes whenever the organisation's set does (a version or a time of last change the host keeps beside the definitions), or `null` when the organisation defines nothing. It is asked every time, so it must be cheap |
+| `CacheKeyAsync(organisation, ct)` | once on every contract 2 request of an organisation (a batch is one request) | a text that changes whenever the organisation's set does (a version or a time of last change the host keeps beside the definitions), or `null` when the organisation defines nothing. It is asked every time, so it must be cheap |
 | `ReadAsync(organisation, ct)` | when the key is not the one the host last composed for that organisation | `DynamicEntitySet(Types, Storage)`: the entries as the `types` object of a schema document, and per entity id where its rows are stored (`EntityStorage(collection, database?)`) |
 
 **The model of a request.** The engine composes the host's own model with what it accepts of the
 organisation's set (`DynamicEntityComposer.Compose`) and binds the request against the result. The
 host's entities are shared by reference and never written; an organisation sees its own dynamic
-entities and nobody else's, also where two organisations use the same id. A composition is kept per
-organisation for as long as the cache key stays (`Dynamic:CachedOrganisations` organisations, the
-ones used last), and requests that arrive together read a set once. What the source throws is
-answered as 500 `INTERNAL_ERROR` and nothing of it is kept.
+entities and nobody else's, also where two organisations use the same id. A request asks for the
+cache key once: the queries of a batch all bind against the set as the batch found it, whatever
+the source says in between. A composition is kept per organisation for as long as the cache key
+stays (`Dynamic:CachedOrganisations` organisations, the ones used last; one whose set is being read
+is never dropped, so a host is above that number for as long as more reads run at once than it
+keeps), and requests that arrive together read a set once.
+
+What the source throws is answered as 500 `INTERNAL_ERROR`, and so is a source that does not
+answer within `Dynamic:ReadTimeoutMs`, for the key and for the set each (the token it is handed
+ends then, and a source that does not honour it is left behind all the same). The requests that
+waited for a read that failed fail with it, at once: nobody reads again for them. Nothing is kept
+of a failure, so the next request reads again. Only a read whose own caller gave up is taken over
+by a request that waited for it.
 
 **The subset.** A dynamic entity is described in a subset of the schema document's pool format, and
 the subset is closed: a member of the format that is not named here leaves the entry out.
@@ -223,44 +237,66 @@ the subset is closed: a member of the format that is not named here leaves the e
   host's own model. A structural type is `t_<name>` and is not in the host's pool; an entity holds
   structural types of its own set only, and no type holds itself.
 - **Members.** `name` (`[a-z][a-zA-Z0-9_]*`, once per entry), `storageName` (once per entry, without
-  `.`, `$`, `*` and `#`), `kind` and `nullable` are required; `displayName`, `description`,
-  `constraints` (`maxLength` on a string, `min`, `max`, `pattern`) and `deprecated` (`since`,
-  `replacedBy`, `note`) are optional.
-- **Kinds.** `string`, `long`, `decimal`, `bool`, `dateTime`, `guid`, `object` (with `type`),
-  `array` (with `of`: any of the others, no array of arrays) and `unknown`. The host stores each as
-  the engine reads a member of that kind: a string, an Int64, a Decimal128, a boolean, a BSON date,
-  a binary guid of subtype 4. An `unknown` member is projectable and takes `exists`, nothing else.
+  `.`, `$`, `*` and `#`, and not starting with `__`: the engine keeps fields of its own under such
+  names on a row while a pipeline runs, and removes them), `kind` and `nullable` are required;
+  `displayName`, `description`, `constraints` (`maxLength` on a string, `min`, `max`, `pattern`)
+  and `deprecated` (`since`, `replacedBy`, `note`) are optional. A name and a text are text: an
+  escape that is half of a surrogate pair (`"\ud800"` on its own) leaves out the entry it stands in.
+- **Kinds.** `string`, `long`, `decimal`, `bool`, `date`, `dateTime`, `guid`, `object` (with
+  `type`), `array` (with `of`: any of the others, no array of arrays) and `unknown`. The host stores
+  each as the engine reads a member of that kind: a string, an Int64, a Decimal128, a boolean, a
+  BSON date, a binary guid of subtype 4. An `unknown` member is projectable and takes `exists`,
+  nothing else.
+- **A `date`** is a day of the calendar (`YYYY-MM-DD` as an operand and in a row) and is stored as
+  a BSON date at 00:00:00.000 UTC of that day. That is the host's to keep: a row stored at another
+  time of day (a local midnight written as its UTC instant, a timestamp) is read as the UTC day it
+  falls on, `eq` and `in` do not match it, and `group` and `values` keep it apart from the rows of
+  that day. There is no tolerant mode and no diagnostic, so the host conforms what it writes. A
+  member that holds an instant is a `dateTime`.
 - **Key and scope.** The key is the member `id`: a guid, never null, stored under `_id`. The rows
   are scoped by the member `organizationId`: a guid, never null, under any storage name. An entity
   without either is left out: the engine never reads a collection it cannot scope.
 - **Storage.** A collection name is not empty, holds no `$` or NUL and does not start with
   `system.`; a database name is optional. Two organisations may share a collection: the scope keeps
   their rows apart.
-- **Limits.** `Dynamic:MaxEntities` entities per organisation (the ones past it, in the order of
-  their ids, are left out) and `Dynamic:MaxPaths` paths per entity.
+- **Limits.** `Dynamic:MaxEntities` entities per organisation: the entities are taken in the order
+  of their ids, one that is left out for another reason takes no place, and the ones past the limit
+  are left out. `Dynamic:MaxPaths` paths per entity, none deeper than 32 segments: reading an entity
+  stops at the limit, so one that is left out for its paths has cost the host no more than that.
 - **Not in this version.** References (so no `lookup` and no `resolve` reaches or leaves a dynamic
   entity: `LOOKUP_NOT_DECLARED`, `RESOLVE_NOT_DECLARED`), aliases and retired ids, addon bags, item
-  collections, enums, dictionaries, variants, and the kinds `int`, `double`, `date`, `timeSpan` and
+  collections, enums, dictionaries, variants, and the kinds `int`, `double`, `timeSpan` and
   `binary`. Contract 1 does not see a dynamic entity at all (`UNKNOWN_ENTITY`, on the rewrite and
   on the legacy pipeline).
 
 **What is left out.** An entry that breaks a rule is left out with a build finding, and the rest of
-the set answers. The host logs each composition once (`OxQL.AspNetCore.Dynamic.DynamicEntityModels`):
-a warning with the organisation, how many entities were accepted and how many findings there are,
-then one line per finding (the first twenty); a set accepted whole is a debug line. A host that
-calls `DynamicEntityComposer.Compose` when a definition is saved refuses there what a request would
-leave out. The codes (`BuildCodes`):
+the set answers. Nothing a set contains fails a request or the host: a set that cannot be read at
+all (it is not an object of entries, or reading it throws) is refused whole with one finding, and
+the organisation's requests bind against the host's own model. The findings come in one order
+however the set is written: an id that cannot be read, the entries that break a rule of their own
+in the order of their ids, then the entities left out for a type they hold, their storage or a
+limit, in the order of theirs. The host logs each composition once
+(`OxQL.AspNetCore.Dynamic.DynamicEntityModels`): a warning with the organisation, how many entities
+were accepted and how many findings there are, then one line per finding (the first twenty); a set
+accepted whole is a debug line.
+
+A host that checks a definition when it is saved refuses there what a request would leave out.
+`DynamicEntityModels.Compose(set)`, on the singleton the registration adds, composes a set exactly
+as a request of this host would: with the host's own model, under its namespace and with its
+configured limits. It reads nothing from the source and keeps nothing, and the composition it
+returns carries the findings. (`DynamicEntityComposer.Compose` is the same for a model, a
+namespace and limits handed in.) The codes (`BuildCodes`):
 
 | code | what it says |
 |---|---|
-| `dynamic-set-unreadable` | the set is not an object of entries; none of it is described |
-| `dynamic-id-invalid` | an id is neither an entity id under the host's namespace nor `t_<name>`, or the entry's `entity` marker does not fit its id |
+| `dynamic-set-unreadable` | the set is not an object of entries, or reading it failed (the message names the kind of failure, not its text); none of it is described |
+| `dynamic-id-invalid` | an id is neither an entity id under the host's namespace nor `t_<name>`, the entry's `entity` marker does not fit its id, or the id cannot be read as text (the finding then names the namespace) |
 | `dynamic-id-taken` | an id is one of the host's own model (an entity, a retired id, a pool type), or the set names it twice |
-| `dynamic-limit-exceeded` | more entities than `MaxEntities` (detail `entities`), or an entity with more paths than `MaxPaths` (detail `paths`) |
+| `dynamic-limit-exceeded` | more accepted entities than `MaxEntities` (detail `entities`), or an entity with more paths than `MaxPaths` or a path deeper than 32 segments (detail `paths`) |
 | `dynamic-entity-storage-missing` | no collection for the entity, or a name MongoDB does not take |
 | `dynamic-entity-key-invalid` | the key is not `id`, a guid that is never null, stored under `_id` |
 | `dynamic-entity-scope-invalid` | no `organizationId` that is a guid and never null |
-| `dynamic-member-invalid` | a member is not described as the subset asks (name, storage name, `nullable`, a constraint) |
+| `dynamic-member-invalid` | a member is not described as the subset asks (name, storage name, `nullable`, a constraint), is stored under a name starting with `__`, or the entry holds a name or text that cannot be read as text |
 | `dynamic-kind-unsupported` | a member has a kind a dynamic entity cannot have, or none |
 | `dynamic-feature-unsupported` | an entry uses a part of the format that is not in the subset, or states something other than what follows from its members |
 | `dynamic-type-unresolved` | an entry points at a type that is no structural type of the same set, was itself left out, or holds itself |
@@ -269,11 +305,15 @@ leave out. The codes (`BuildCodes`):
 (`DynamicEntityComposition.Types`: ids ordinally sorted, the members of an entry in the format's
 order, what follows from the members written out, a `storageName` where it is not the one a reader
 of a schema document derives from the name, no whitespace) and names it by the hash of that text
-(`Revision`, `sha256:…`). Explain carries it as `revision.entities[<namespace>]` whenever the
-asking organisation has dynamic entities, and a type reference of a dynamic entity names it as
-`entitiesRevision` where a static one names `schemaRevision`. The engine has no endpoint for the
-text itself: a host publishes it (the Simplic base package does, as `GET /schema/entities`), and a
-caller whose copy has another revision loads it again. Where rows are stored is no part of it.
+(`Revision`, `sha256:…`). Explain carries it as `revision.entities[<namespace>]`, under the
+namespace the dynamic entities are registered for, whenever the asking organisation has an
+accepted dynamic entity, and a type reference of a dynamic entity names it as `entitiesRevision`
+where a static one names `schemaRevision`. An organisation of which no entity is accepted (it has
+no set, an empty one, or one the engine left out whole) has no `revision.entities`: a reader that
+holds a set that is not empty reads the absence as a change and loads the text again. The engine
+has no endpoint for the text itself: a host publishes it (the Simplic base package does, as
+`GET /schema/entities`), and a caller whose copy has another revision loads it again. Where rows
+are stored is no part of it.
 The meter counts every dynamic entity under one `entity` tag, `(dynamic)`. `GET /oxql/health` and
 the check of remote references speak of the host's own model.
 
@@ -328,7 +368,8 @@ Where each limit is enforced, and how it reaches calls between services, is in
 | `Cache:AddonDefinitionTtlSeconds` | 30 | a host's addon definition cache |
 | `Cache:HealthProbeTtlSeconds` | 10 | how long `/oxql/health` reuses the last reachability measurement |
 | `Cache:OwnerUnavailableTtlSeconds` | 5 | how long an owner that did not answer (no connection, no answer within its call budget, HTTP 404 on the internal query route) is not called again: its aliases are `null` at once instead of after the call budget, with the code and `params.reason` of the call that failed (`RESOLVE_UNREACHABLE`, or `RESOLVE_TIMEOUT` after a timeout) and `params.remembered`; `0` remembers nothing |
-| `Dynamic:MaxEntities` / `MaxPaths` / `CachedOrganisations` | 200 / 1 000 / 256 | on a host with dynamic entities: the entities one organisation may define / the paths one of them may have (what is past either is left out with a build finding) / the organisations whose composed model the host keeps, the ones used last |
+| `Dynamic:MaxEntities` / `MaxPaths` / `CachedOrganisations` | 200 / 1 000 / 256 | on a host with dynamic entities: the entities of one organisation that are accepted / the paths one of them may have (what is past either is left out with a build finding) / the organisations whose composed model the host keeps, the ones used last (one whose set is being read is never dropped) |
+| `Dynamic:ReadTimeoutMs` | 10 000 | how long the host's `IDynamicEntitySource` may take to answer, for the cache key and for the set each; past it the request, and every request waiting for the same read, is 500 `INTERNAL_ERROR`. 0 or less: no deadline |
 | `Cursor:SigningKey` | — | required; the host does not start without it; cursors are HMAC-signed with a key derived from it |
 | `Startup:StrictRemoteReferences` | unset | whether a declared remote reference into a service the host has no `InternalHosts` entry for stops the host from starting: `true` in every environment, `false` in none (the error line per service and health's `configured: false` stay); unset, it stops in `Development`, `Local` and under continuous integration |
 
@@ -872,9 +913,10 @@ What a caller without the contract header reads differently:
   and the `dynamic-*` build findings (`OxQL.Model`); `AddOxQLDynamicEntities`,
   `DynamicEntityModels`, two optional constructor parameters of `OxQLQueryService`
   (`OxQL.AspNetCore`); `RequestContext.Dynamic`, `ExplainRevision.Entities`,
-  `OxQLMetrics.DynamicEntity` and the options `Dynamic:MaxEntities`, `MaxPaths` and
-  `CachedOrganisations` (`OxQL.Core`). A host that registers no source answers every request as
-  before: explain's `revision` has no `entities` member and no type reference an `entitiesRevision`.
+  `OxQLMetrics.DynamicEntity` and the options `Dynamic:MaxEntities`, `MaxPaths`,
+  `CachedOrganisations` and `ReadTimeoutMs` (`OxQL.Core`). A host that registers no source answers
+  every request as before: explain's `revision` has no `entities` member and no type reference an
+  `entitiesRevision`.
 - **Model build.** The finding `reference-target-unprefixed`: a target id without a service prefix
   that is no entity of the host names no owning service and emits no reference.
 - **API.** `OwnerAvailability` and `OwnerOutage`; `RemoteReferenceValidator`,

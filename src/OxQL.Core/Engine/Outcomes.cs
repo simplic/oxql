@@ -978,10 +978,12 @@ public sealed record ExplainRevision
     public string? Addons { get; init; }
 
     /// <summary>
-    /// The revision of the asking organisation's dynamic entities, per service that defines any for
-    /// it: the revision the service's <c>GET /schema/entities</c> answers that organisation with. A
-    /// reader whose set of a service has another revision loads it again. Absent when the
-    /// organisation has no dynamic entity at any service the answer names.
+    /// The revision of the asking organisation's dynamic entities at this host, under the namespace
+    /// the host registered them for: the revision the host's <c>GET /schema/entities</c> answers that
+    /// organisation with. Only this host's are named, never an owner's. A reader whose set has another
+    /// revision loads it again. Absent when no dynamic entity of the organisation is accepted (it has
+    /// no set, an empty one, or one that was left out whole): a reader that holds a set that is not
+    /// empty reads the absence as a change.
     /// </summary>
     [JsonPropertyName("entities")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

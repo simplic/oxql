@@ -90,14 +90,14 @@ public sealed class OxQLQueryService : IOxQLQueryService
         ExecuteAsync(request, maxTimeMs, internalCall: false, cancellationToken);
 
     private Task<QueryOutcome> ExecuteAsync(QueryRequest request, int? maxTimeMs, bool internalCall, CancellationToken cancellationToken) =>
-        ExecuteAsync(request, maxTimeMs, internalCall, null, OxQLMetrics.RouteQuery, cancellationToken);
+        ExecuteAsync(request, maxTimeMs, internalCall, null, null, OxQLMetrics.RouteQuery, cancellationToken);
 
-    private Task<QueryOutcome> ExecuteAsync(QueryRequest request, int? maxTimeMs, bool internalCall, RequestContext? shared, string route, CancellationToken cancellationToken) =>
+    private Task<QueryOutcome> ExecuteAsync(QueryRequest request, int? maxTimeMs, bool internalCall, RequestContext? shared, DynamicOfBatch? composed, string route, CancellationToken cancellationToken) =>
         Measured(
             route,
             request?.EntityType,
             outcome => (outcome as QueryOutcome.Refused)?.Refusal,
-            reached => Guarded(QueryOutcome.Of, () => RunAsync(request!, maxTimeMs, internalCall, shared, reached, cancellationToken), cancellationToken));
+            reached => Guarded(QueryOutcome.Of, () => RunAsync(request!, maxTimeMs, internalCall, shared, composed, reached, cancellationToken), cancellationToken));
 
     /// <summary>
     /// Runs one query and counts it on the engine's meter (<see cref="OxQLMetrics"/>): the contract it
@@ -154,7 +154,7 @@ public sealed class OxQLQueryService : IOxQLQueryService
         OxQLMetrics.Record(ContractOf(options, httpContextAccessor?.HttpContext), route, OxQLMetrics.EntityOf(model, entity), outcome, System.Diagnostics.Stopwatch.GetElapsedTime(started));
     }
 
-    private async Task<QueryOutcome> RunAsync(QueryRequest request, int? maxTimeMs, bool internalCall, RequestContext? shared, System.Runtime.CompilerServices.StrongBox<bool> reached, CancellationToken cancellationToken)
+    private async Task<QueryOutcome> RunAsync(QueryRequest request, int? maxTimeMs, bool internalCall, RequestContext? shared, DynamicOfBatch? composed, System.Runtime.CompilerServices.StrongBox<bool> reached, CancellationToken cancellationToken)
     {
         // A null query is a caller error, not a fault: the batch route can carry one
         // ({"queries":[null]}) and the body of the query route can be the literal `null`.
@@ -168,7 +168,7 @@ public sealed class OxQLQueryService : IOxQLQueryService
 
         // The queries of a batch that run side by side share the context their batch read once;
         // each is measured on its own, from when it starts.
-        var context = shared is null ? await ContextAsync(maxTimeMs, internalCall, cancellationToken) : shared with { MaxTimeMs = maxTimeMs, Timing = Measuring(httpContextAccessor?.HttpContext) };
+        var context = shared is null ? await ContextAsync(maxTimeMs, internalCall, composed, cancellationToken) : shared with { MaxTimeMs = maxTimeMs, Timing = Measuring(httpContextAccessor?.HttpContext) };
 
         if (context.Contract == 1)
         {
@@ -267,6 +267,10 @@ public sealed class OxQLQueryService : IOxQLQueryService
 
         var measured = new System.Collections.Concurrent.ConcurrentQueue<QueryTiming>();
 
+        // The queries that run one after another build a context each, and all of them bind against the
+        // organisation's dynamic entities as the batch found them: the source is asked once for the batch.
+        var composed = shared is null ? new DynamicOfBatch() : null;
+
         // The entries the host could not read are answered in their places with what is wrong with them.
         var unread = httpContextAccessor?.HttpContext?.Items[OxQLRequestBodyAttribute.EntriesItem] as IReadOnlyDictionary<int, Refusal>;
         var contract2 = ContractOf(options, httpContextAccessor?.HttpContext) != 1;
@@ -285,7 +289,7 @@ public sealed class OxQLQueryService : IOxQLQueryService
             if (outcome is QueryOutcome.Refused answered)
                 Count(OxQLMetrics.RouteBatch, query?.EntityType, OxQLMetrics.OutcomeOf(answered.Refusal), entered);
 
-            outcome ??= await ExecuteAsync(query!, left, internalCall, shared, OxQLMetrics.RouteBatch, token).ConfigureAwait(false);
+            outcome ??= await ExecuteAsync(query!, left, internalCall, shared, composed, OxQLMetrics.RouteBatch, token).ConfigureAwait(false);
 
             if (outcome is QueryOutcome.Success { Result.Measured: { } timing })
                 measured.Enqueue(timing);
@@ -519,16 +523,49 @@ public sealed class OxQLQueryService : IOxQLQueryService
         ContextAsync(maxTimeMs, internalCall: false, cancellationToken);
 
     /// <summary>The context of the current request; <paramref name="internalCall"/> marks it as arriving over the internal route.</summary>
-    public async ValueTask<RequestContext> ContextAsync(int? maxTimeMs, bool internalCall, CancellationToken cancellationToken)
+    public ValueTask<RequestContext> ContextAsync(int? maxTimeMs, bool internalCall, CancellationToken cancellationToken) =>
+        ContextAsync(maxTimeMs, internalCall, null, cancellationToken);
+
+    /// <summary>
+    /// The organisation's dynamic entities as one batch found them: read for its first query and
+    /// handed to every later one, so the queries of a batch bind against one model whatever the
+    /// source says in between. A read that failed fails the later queries the same way, at once.
+    /// </summary>
+    private sealed class DynamicOfBatch
+    {
+        private readonly Lock gate = new();
+        private Guid organisation;
+        private Task<Model.Dynamic.DynamicEntityComposition?>? read;
+
+        public Task<Model.Dynamic.DynamicEntityComposition?> For(Guid asked, Func<Task<Model.Dynamic.DynamicEntityComposition?>> ask)
+        {
+            lock (gate)
+            {
+                if (read is null || organisation != asked)
+                {
+                    organisation = asked;
+                    read = ask();
+                }
+
+                return read;
+            }
+        }
+    }
+
+    private async ValueTask<RequestContext> ContextAsync(int? maxTimeMs, bool internalCall, DynamicOfBatch? composed, CancellationToken cancellationToken)
     {
         var httpContext = httpContextAccessor?.HttpContext;
         var organisation = await scope.OrganisationAsync(httpContext, cancellationToken);
         var contract = ContractOf(httpContext);
+        var dynamicSource = this.dynamicSource;
+        var dynamicModels = this.dynamicModels;
 
         // The organisation's dynamic entities are part of the model its contract 2 requests bind against.
         // Contract 1 was written before there were any and does not see them.
         var dynamic = contract != 1 && organisation is { } scoped && dynamicSource is not null && dynamicModels is not null
-            ? await dynamicModels.ForAsync(dynamicSource, scoped, cancellationToken)
+            ? composed is null
+                ? await dynamicModels.ForAsync(dynamicSource, scoped, cancellationToken)
+                : await composed.For(scoped, () => dynamicModels.ForAsync(dynamicSource, scoped, cancellationToken).AsTask())
             : null;
 
         if (dynamic is not null)

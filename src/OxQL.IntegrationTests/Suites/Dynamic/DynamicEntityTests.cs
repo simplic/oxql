@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json.Nodes;
 using FluentAssertions;
 using Microsoft.Extensions.Logging;
+using MongoDB.Bson;
 using OxQL.AspNetCore.Dynamic;
 using OxQL.Core.Binding;
 using OxQL.IntegrationTests.Fixtures;
@@ -26,6 +27,8 @@ public class DynamicEntityTests(DynamicFleet fleet) : IClassFixture<DynamicFleet
     private const string Kpi = KpiCorpus.Kpi;
 
     private static readonly DateTime MidFebruary = new(2026, 2, 15, 0, 0, 0, DateTimeKind.Utc);
+
+    private static readonly DateOnly EighthOfMarch = new(2026, 3, 8);
 
     private static bool Any<T>(IReadOnlyList<T>? values, Func<T, bool> test) => values is not null && values.Any(test);
 
@@ -70,6 +73,16 @@ public class DynamicEntityTests(DynamicFleet fleet) : IClassFixture<DynamicFleet
         ["dateTime range"] = ("""{ "day": { "gte": "2026-01-10T00:00:00Z", "lt": "2026-02-15T00:00:00Z" } }""",
             row => row.Day >= new DateTime(2026, 1, 10, 0, 0, 0, DateTimeKind.Utc) && row.Day < MidFebruary),
         ["dateTime eq"] = ("""{ "day": { "eq": "2026-01-18T06:00:00Z" } }""", row => row.Day == new DateTime(2026, 1, 18, 6, 0, 0, DateTimeKind.Utc)),
+
+        ["date eq"] = ("""{ "booked": { "eq": "2026-03-08" } }""", row => row.Booked == EighthOfMarch),
+        ["date neq"] = ("""{ "booked": { "neq": "2026-03-08" } }""", row => row.Booked != EighthOfMarch),
+        ["date in"] = ("""{ "booked": { "in": ["2026-03-01", "2026-03-20"] } }""", row => row.Booked == new DateOnly(2026, 3, 1) || row.Booked == new DateOnly(2026, 3, 20)),
+        ["date gt"] = ("""{ "booked": { "gt": "2026-03-15" } }""", row => row.Booked > new DateOnly(2026, 3, 15)),
+        ["date lte"] = ("""{ "booked": { "lte": "2026-03-03" } }""", row => row.Booked <= new DateOnly(2026, 3, 3)),
+        ["date range"] = ("""{ "booked": { "gte": "2026-03-05", "lt": "2026-03-12" } }""",
+            row => row.Booked >= new DateOnly(2026, 3, 5) && row.Booked < new DateOnly(2026, 3, 12)),
+        ["date eq null"] = ("""{ "booked": { "eq": null } }""", row => row.Booked is null),
+        ["date not exists"] = ("""{ "booked": { "exists": false } }""", row => !row.Has("booked")),
 
         ["guid eq"] = ($$"""{ "vehicleId": { "eq": "{{KpiCorpus.Vehicle(Org.A, 2)}}" } }""", row => row.VehicleId == KpiCorpus.Vehicle(Org.A, 2)),
         ["guid in"] = ($$"""{ "vehicleId": { "in": ["{{KpiCorpus.Vehicle(Org.A, 1)}}", "{{KpiCorpus.Vehicle(Org.A, 5)}}"] } }""",
@@ -121,8 +134,136 @@ public class DynamicEntityTests(DynamicFleet fleet) : IClassFixture<DynamicFleet
         (await client.SendAsync(Kpi, """[{ "match": { "route": { "eq": "Berlin" } } }]""")).ShouldRefuse(Codes.NotFilterable, 400);
         (await client.SendAsync(Kpi, """[{ "match": { "trips": { "eq": "many" } } }]""")).ShouldRefuse(Codes.InvalidOperand, 400);
         (await client.SendAsync(Kpi, """[{ "match": { "day": { "gte": "2026-02-15T00:00:00" } } }]""")).ShouldRefuse(Codes.InvalidOperand, 400);
+        (await client.SendAsync(Kpi, """[{ "match": { "booked": { "eq": "2026-03-08T00:00:00Z" } } }]""")).ShouldRefuse(Codes.InvalidOperand, 400, "a day is no instant");
+        (await client.SendAsync(Kpi, """[{ "match": { "booked": { "eq": "2026-02-30" } } }]""")).ShouldRefuse(Codes.InvalidOperand, 400, "no day of the calendar");
+        (await client.SendAsync(Kpi, """[{ "match": { "booked_on": { "eq": "2026-03-08" } } }]""")).ShouldRefuse(Codes.UnknownPath, 400, "a storage name is no path");
         (await client.SendAsync(Kpi, """[{ "match": { "trip_count": { "eq": 1 } } }]""")).ShouldRefuse(Codes.UnknownPath, 400, "a storage name is no path");
         (await client.SendAsync(Kpi, """[{ "match": { "region": { "eq": "north" } } }]""")).ShouldRefuse(Codes.UnknownPath, 400, "the member is organisation B's");
+    }
+
+    [Fact]
+    public async Task DY1_a_day_is_matched_sorted_grouped_and_answered_as_the_day_the_row_is_booked_on()
+    {
+        var client = fleet.Client();
+        var booked = KpiCorpus.A.Where(row => row.Booked is not null).ToList();
+
+        // The row: YYYY-MM-DD, in the order of the days, and the filter keeps exactly the days it names.
+        var from = new DateOnly(2026, 3, 5);
+        var to = new DateOnly(2026, 3, 12);
+        var expected = KpiCorpus.Sorted(Org.A, (row => row.Booked, false))
+            .Select(id => KpiCorpus.A.Single(row => row.Id == id))
+            .Where(row => row.Booked >= from && row.Booked < to)
+            .ToList();
+
+        expected.Should().HaveCountGreaterThan(10);
+
+        var walk = await client.WalkAsync(Kpi, """
+            [{ "match": { "booked": { "gte": "2026-03-05", "lt": "2026-03-12" } } }, { "sort": [{ "booked": "asc" }] }, { "project": { "id": 1, "booked": 1 } }]
+            """, limit: 5);
+
+        walk.Ids.Should().Equal(expected.Select(row => row.Id));
+        walk.Items.Select(item => item["booked"]!.GetValue<string>()).Should().Equal(expected.Select(row => KpiCorpus.Day(row.Booked!.Value)));
+        walk.Pages.Should().BeGreaterThan(2, "the cursor carries a day");
+
+        // A group: one row per day, and under null the rows that hold none.
+        var days = KpiCorpus.A
+            .GroupBy(row => row.Booked)
+            .OrderBy(group => group.Key is null ? 0 : 1).ThenBy(group => group.Key)
+            .Select(group => (Day: group.Key is { } day ? KpiCorpus.Day(day) : null, Rows: group.Count()))
+            .ToList();
+
+        days.Should().HaveCount(21, "twenty days and the rows without one");
+
+        var grouped = await client.SendAsync(Kpi, """
+            [{ "group": { "by": [{ "path": "booked", "as": "day" }], "fields": { "rows": { "count": true } } } }, { "sort": [{ "day": "asc" }] }]
+            """);
+
+        grouped.ShouldBeOk();
+        grouped.Items.Select(item => (Day: item!["day"]?.GetValue<string>(), Rows: item["rows"]!.GetValue<int>())).Should().Equal(days);
+
+        // The values of the path are days too.
+        var values = await client.SendAsync(Kpi, """[{ "match": { "booked": { "neq": null } } }, { "values": { "path": "booked", "counts": true } }]""");
+
+        values.ShouldBeOk();
+        values.Items.Select(item => (item!["value"]!.GetValue<string>(), item["count"]!.GetValue<int>()))
+            .Should().BeEquivalentTo(booked.GroupBy(row => row.Booked!.Value).Select(group => (KpiCorpus.Day(group.Key), group.Count())));
+    }
+
+    [Fact]
+    public async Task DY1_a_day_stored_at_another_time_of_day_is_read_as_its_UTC_day_and_is_not_the_day_to_eq_in_or_a_group()
+    {
+        // What the host owes for a 'date' is midnight UTC. Three rows that break it, beside rows that keep it:
+        // an afternoon of the 8th, the 8th's midnight in Berlin (23:00 UTC of the 7th), and the last millisecond of the 8th.
+        var (organisation, collection, client) = await fleet.OrganisationAsync(rows: 30);
+        var database = await fleet.Fleet.Fleet.DatabaseAsync(LabService.Conformance);
+
+        BsonDocument Stray(int n, DateTime stored)
+        {
+            var document = KpiCorpus.Document(KpiCorpus.A[40 + n], organisation);
+
+            document["booked_on"] = new BsonDateTime(stored);
+
+            return document;
+        }
+
+        var afternoon = KpiCorpus.A[40].Id;
+        var berlin = KpiCorpus.A[41].Id;
+        var last = KpiCorpus.A[42].Id;
+
+        await database.GetCollection<BsonDocument>(collection).InsertManyAsync(
+        [
+            Stray(0, new DateTime(2026, 3, 8, 15, 30, 0, DateTimeKind.Utc)),
+            Stray(1, new DateTime(2026, 3, 7, 23, 0, 0, DateTimeKind.Utc)),
+            Stray(2, new DateTime(2026, 3, 8, 23, 59, 59, 999, DateTimeKind.Utc)),
+        ]);
+
+        fleet.Source.Define(organisation, KpiCorpus.Types(KpiCorpus.KpiEntry()), new Dictionary<string, string> { [Kpi] = collection });
+
+        var kept = KpiCorpus.A.Take(30).Where(row => row.Booked == EighthOfMarch).Select(row => row.Id).ToList();
+
+        kept.Should().NotBeEmpty("rows stored at midnight are the 8th beside the strays");
+
+        static IEnumerable<Guid> InIdOrder(IEnumerable<Guid> ids) => ids.OrderBy(id => id.Wire(), StringComparer.Ordinal);
+
+        // The row answers the UTC day the stored instant falls on.
+        var rows = await client.PullAsync(Kpi, """{ "booked": 1 }""", limit: 50);
+        var days = rows.ToDictionary(row => row["id"]!.GetValue<string>(), row => row["booked"]?.GetValue<string>(), StringComparer.Ordinal);
+
+        days[afternoon.Wire()].Should().Be("2026-03-08");
+        days[berlin.Wire()].Should().Be("2026-03-07", "the host wrote a local midnight as its instant, and the engine has no zone for a day");
+        days[last.Wire()].Should().Be("2026-03-08");
+
+        // 'eq' and 'in' compare with midnight: no stray is the day its row says.
+        (await client.MatchIdsAsync(Kpi, """{ "booked": { "eq": "2026-03-08" } }""")).Should().Equal(InIdOrder(kept));
+        (await client.MatchIdsAsync(Kpi, """{ "booked": { "in": ["2026-03-07", "2026-03-08"] } }""")).Should().NotContain([afternoon, berlin, last]);
+        (await client.MatchIdsAsync(Kpi, """{ "booked": { "neq": "2026-03-08" } }""")).Should().Contain([afternoon, berlin, last]);
+
+        // A range is by the instant, so the half-open day finds what 'eq' does not.
+        (await client.MatchIdsAsync(Kpi, """{ "booked": { "gte": "2026-03-08", "lt": "2026-03-09" } }""")).Should().Equal(InIdOrder(kept.Append(afternoon).Append(last)));
+        (await client.MatchIdsAsync(Kpi, """{ "booked": { "gt": "2026-03-08" } }""")).Should().Contain([afternoon, last], "after midnight is after the day's operand");
+        (await client.MatchIdsAsync(Kpi, """{ "booked": { "lte": "2026-03-08" } }""")).Should().Contain(berlin).And.NotContain([afternoon, last]);
+
+        // A group keys by the instant and writes each key as its day: the 8th is three rows of the answer.
+        var grouped = await client.SendAsync(Kpi, """
+            [{ "match": { "booked": { "gte": "2026-03-07", "lt": "2026-03-09" } } },
+             { "group": { "by": [{ "path": "booked", "as": "day" }], "fields": { "rows": { "count": true } } } },
+             { "sort": [{ "day": "asc" }] }]
+            """);
+
+        var seventh = KpiCorpus.A.Take(30).Count(row => row.Booked == new DateOnly(2026, 3, 7));
+
+        grouped.ShouldBeOk();
+        grouped.Items.Select(item => (Day: item!["day"]!.GetValue<string>(), Rows: item["rows"]!.GetValue<int>())).Should().Equal(
+            new[] { ("2026-03-07", seventh), ("2026-03-07", 1), ("2026-03-08", kept.Count), ("2026-03-08", 1), ("2026-03-08", 1) }.Where(key => key.Item2 > 0));
+
+        // And so are the values of the path: the day is listed once for each instant the rows hold of it.
+        var values = await client.SendAsync(Kpi, """
+            [{ "match": { "booked": { "gte": "2026-03-08", "lt": "2026-03-09" } } }, { "values": { "path": "booked", "counts": true } }]
+            """);
+
+        values.ShouldBeOk();
+        values.Items.Select(item => (item!["value"]!.GetValue<string>(), item["count"]!.GetValue<int>()))
+            .Should().BeEquivalentTo(new[] { ("2026-03-08", kept.Count), ("2026-03-08", 1), ("2026-03-08", 1) });
     }
 
     // ── DY2: sorts and the cursor ───────────────────────────────────────────────────────────
@@ -136,6 +277,8 @@ public class DynamicEntityTests(DynamicFleet fleet) : IClassFixture<DynamicFleet
         ["decimal asc"] = ("""[{ "revenue": "asc" }]""", [(row => row.Revenue, false)]),
         ["bool asc"] = ("""[{ "closed": "asc" }]""", [(row => row.Closed, false)]),
         ["dateTime desc"] = ("""[{ "day": "desc" }]""", [(row => row.Day, true)]),
+        ["date asc"] = ("""[{ "booked": "asc" }]""", [(row => row.Booked, false)]),
+        ["date desc, then long"] = ("""[{ "booked": "desc" }, { "trips": "asc" }]""", [(row => row.Booked, true), (row => row.Trips, false)]),
         ["guid asc"] = ("""[{ "vehicleId": "asc" }]""", [(row => row.VehicleId?.Wire(), false)]),
         ["object members"] = ("""[{ "route.from": "asc" }, { "route.stops": "desc" }]""", [(row => row.Route?.From, false), (row => row.Route?.Stops, true)]),
         ["two levels down"] = ("""[{ "route.geo.lat": "desc" }]""", [(row => row.Route?.Lat, true)]),
@@ -208,6 +351,7 @@ public class DynamicEntityTests(DynamicFleet fleet) : IClassFixture<DynamicFleet
         beyond["trips"]!.ToJsonString().Should().Be("9007199254740993");
         beyond["revenue"]!.ToJsonString().Should().Be("13.25");
         beyond["day"]!.GetValue<string>().Should().Be("2026-01-18T06:00:00Z");
+        beyond["booked"]!.GetValue<string>().Should().Be("2026-03-08", "a day is written as a day, with no time and no zone");
         beyond["route"]!["from"]!.GetValue<string>().Should().Be("Hamburg", "the member is stored as 'origin'");
         beyond.ContainsKey("trip_count").Should().BeFalse("a row speaks wire names");
         beyond.ContainsKey("org").Should().BeFalse();
@@ -335,7 +479,7 @@ public class DynamicEntityTests(DynamicFleet fleet) : IClassFixture<DynamicFleet
         members.Should().Contain(
         [
             new("id", "guid"), new("organizationId", "guid"), new("name", "string"), new("trips", "long"), new("revenue", "decimal"),
-            new("closed", "bool"), new("day", "dateTime"), new("vehicleId", "guid"), new("route.from", "string"), new("route.stops", "long"),
+            new("closed", "bool"), new("day", "dateTime"), new("booked", "date"), new("vehicleId", "guid"), new("route.from", "string"), new("route.stops", "long"),
             new("route.geo.lat", "decimal"), new("legs.km", "decimal"), new("legs.note", "string"),
         ]);
         members.Keys.Should().Contain(["tags", "raw", "route", "legs"]).And.NotContain(["region", "trip_count"]);

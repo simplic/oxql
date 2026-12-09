@@ -304,6 +304,8 @@ public sealed class ExplainTypes
     /// <summary>
     /// A type as a reference: the entity, the item collection whose element it is, the service that owns
     /// the entity and the revision of the schema document that service publishes (absent when it publishes none).
+    /// A dynamic entity is in no schema document: its reference names the revision of the asking
+    /// organisation's dynamic entities instead, which is where a reader finds its members.
     /// </summary>
     private JsonObject Reference(EntityDef entity, string? item)
     {
@@ -314,7 +316,9 @@ public sealed class ExplainTypes
 
         reference["service"] = entity.Namespace;
 
-        if (revision is not null)
+        if (entity.IsDynamic)
+            reference["entitiesRevision"] = context.Dynamic?.Revision;
+        else if (revision is not null)
             reference["schemaRevision"] = revision;
 
         return reference;
@@ -1064,7 +1068,7 @@ public sealed class ExplainTypes
 
                 var reference = new JsonObject();
 
-                foreach (var member in (string[])["entity", "item", "service", "schemaRevision", "of"])
+                foreach (var member in (string[])["entity", "item", "service", "schemaRevision", "entitiesRevision", "of"])
                     if (named[member] is { } fact)
                         reference[member] = fact.DeepClone();
 

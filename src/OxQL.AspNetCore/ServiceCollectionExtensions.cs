@@ -58,6 +58,7 @@ public static class ServiceCollectionExtensions
         services.TryAddEnumerable(ServiceDescriptor.Transient<Microsoft.AspNetCore.Mvc.ApiExplorer.IApiDescriptionProvider, OpenApi.OxQLApiDescriptionProvider>());
         services.AddHostedService<RemoteReferenceValidationStarter>();
         services.AddTransient<IStartupFilter, ScopeProviderStartupFilter>();
+        services.AddTransient<IStartupFilter, DynamicNamespaceStartupFilter>();
         services.AddTransient<IStartupFilter, RemoteReferenceStartupFilter>();
 
         services.AddOptions<Microsoft.AspNetCore.Mvc.JsonOptions>()
@@ -108,6 +109,101 @@ public static class ServiceCollectionExtensions
 
         services.TryAddScoped<IOxQLScopeProvider>(_ => new DelegateOxQLScopeProvider(organisation));
         return services;
+    }
+
+    /// <summary>
+    /// Registers the host's dynamic entities: entities it defines at runtime, per organisation, which a
+    /// contract 2 request queries like the ones the host declares in code. <typeparamref name="TSource"/>
+    /// is resolved per request; <paramref name="namespace"/> is the first segment of every dynamic
+    /// entity's id, the host's OxQL namespace: the one its own entities are under, where it has any.
+    /// <paramref name="prefix"/> is what the name of every dynamic entity starts with
+    /// (<c>[a-z][a-z0-9_]*</c>, at most <see cref="Model.Dynamic.DynamicEntityComposer.MaxPrefixLength"/>
+    /// characters, for example <c>ds_</c>): an id is <c>&lt;namespace&gt;.&lt;prefix&gt;&lt;rest&gt;</c>, so it is never
+    /// the id of an entity the host declares in code. A host whose own entities are all under another
+    /// namespace does not start, and neither does one that declares an entity under
+    /// <paramref name="namespace"/> whose name starts with <paramref name="prefix"/>. The bounds are the
+    /// <c>OxQL:Dynamic</c> options.
+    /// </summary>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="namespace"/> is not the first segment of an entity id, or <paramref name="prefix"/>
+    /// is null, empty or no prefix: the host does not start.
+    /// </exception>
+    public static IServiceCollection AddOxQLDynamicEntities<TSource>(this IServiceCollection services, string @namespace, string prefix)
+        where TSource : class, Model.Dynamic.IDynamicEntitySource
+    {
+        Dynamic.DynamicEntityModels.Check(@namespace, prefix);
+
+        services.TryAddScoped<Model.Dynamic.IDynamicEntitySource, TSource>();
+
+        return services.AddDynamicEntityModels(@namespace, prefix);
+    }
+
+    /// <summary>
+    /// Registers the host's dynamic entities with a source the host builds itself, once per request
+    /// (see <see cref="AddOxQLDynamicEntities{TSource}(IServiceCollection, string, string)"/>).
+    /// </summary>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="namespace"/> is not the first segment of an entity id, or <paramref name="prefix"/>
+    /// is null, empty or no prefix: the host does not start.
+    /// </exception>
+    public static IServiceCollection AddOxQLDynamicEntities(this IServiceCollection services, string @namespace, string prefix, Func<IServiceProvider, Model.Dynamic.IDynamicEntitySource> source)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        Dynamic.DynamicEntityModels.Check(@namespace, prefix);
+
+        services.TryAddScoped(source);
+
+        return services.AddDynamicEntityModels(@namespace, prefix);
+    }
+
+    private static IServiceCollection AddDynamicEntityModels(this IServiceCollection services, string @namespace, string prefix)
+    {
+        services.TryAddSingleton(provider => new Dynamic.DynamicEntityModels(
+            provider.GetRequiredService<Core.Engine.IEntityModelProvider>(),
+            provider.GetRequiredService<OxQLOptions>(),
+            @namespace,
+            prefix,
+            provider.GetService<Microsoft.Extensions.Logging.ILogger<Dynamic.DynamicEntityModels>>()));
+
+        return services;
+    }
+
+    /// <summary>
+    /// Refuses to start when the host's dynamic entities are registered under a namespace none of its
+    /// own entities is under, when one of its own entities under that namespace is named with the prefix
+    /// of the dynamic ones, and when it has a source of dynamic entities and no namespace and prefix for
+    /// them (the source was registered by hand). A namespace or a prefix that is none is refused where
+    /// it is registered (<c>AddOxQLDynamicEntities</c>). A host whose model is not built when it starts
+    /// is told by <see cref="Dynamic.DynamicEntityModels"/> itself, before the first set is composed.
+    /// </summary>
+    private sealed class DynamicNamespaceStartupFilter(IServiceProvider provider) : IStartupFilter
+    {
+        public Action<Microsoft.AspNetCore.Builder.IApplicationBuilder> Configure(Action<Microsoft.AspNetCore.Builder.IApplicationBuilder> next)
+        {
+            if (provider.GetService<Dynamic.DynamicEntityModels>() is not { } dynamic)
+            {
+                if (provider.GetService<IServiceProviderIsService>()?.IsService(typeof(Model.Dynamic.IDynamicEntitySource)) == true)
+                    throw new InvalidOperationException(
+                        "OxQL refuses to start with an IDynamicEntitySource and no namespace and name prefix for its entities: "
+                        + "register the source with AddOxQLDynamicEntities(namespace, prefix, …), which names both.");
+
+                return next;
+            }
+
+            try
+            {
+                _ = provider.GetRequiredService<Core.Engine.IEntityModelProvider>().Model;
+            }
+            catch (InvalidOperationException)
+            {
+                // The model is not built yet: the check runs before the first set is composed.
+                return next;
+            }
+
+            dynamic.Verify();
+
+            return next;
+        }
     }
 
     /// <summary>Refuses to start when no scope provider is registered.</summary>

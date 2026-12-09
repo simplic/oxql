@@ -316,7 +316,7 @@ Both carry the same four tags, and no other:
 |---|---|
 | `contract` | `1` or `2`: the contract the request was written for (no header is `1` while `Compat:Enabled`) |
 | `route` | `query`, `batch` (each entry of a batch, and a batch refused whole), `explain` |
-| `entity` | the id of the entity the request names, as the host's model has it (a retired id is its current one); `(unknown)` for a name the model does not have, `(none)` for a request refused before the host looked at the entity it names (a body that does not read, a batch refused whole, an explain past its bounds). What a caller types is never a tag |
+| `entity` | the id of the entity the request names, as the host's model has it (a retired id is its current one); `(dynamic)` for a dynamic entity of the caller's organisation, whichever it is (their ids are the organisations' text and unbounded in number); `(unknown)` for a name the model does not have, `(none)` for a request refused before the host looked at the entity it names (a body that does not read, a batch refused whole, an explain past its bounds). What a caller types is never a tag |
 | `outcome` | `ok`, or the first code of the refusal (`UNKNOWN_PATH`, `QUERY_TIMEOUT`, `INTERNAL_ERROR`, …); `cancelled` for a request its caller gave up on; `unbound` for a contract 1 request whose body the host could not bind and answered itself |
 
 The tags are bounded by the model and the code list. Neither the user nor the organisation is a
@@ -377,7 +377,12 @@ ProblemDetails for a caller without the header). An entry is either a success bo
 or a refusal envelope (it has `type`); an entry carries no status of its own, so a caller derives
 it from `type` with the table above. Queries of a public batch run one after another on the host;
 `maxTimeMs` bounds the whole batch: it is one deadline, and each query runs under what is left of it
-when it starts (never above the host's own ceiling), so the batch ends within it. The queries of an
+when the engine starts on it (never above the host's own ceiling), so the batch ends within it.
+What is left is taken once the query has its context: the host's scope and, on a host with dynamic
+entities, the organisation's set, which the batch's first query may wait for. That wait is not cut
+short by the batch (a read of the set serves every request of the organisation and ends by
+`Dynamic:ReadTimeoutMs`); a query that finds nothing left is given one millisecond and times out
+as a query does. The queries of an
 internal batch (a caller's keyed fetch, and the ones a host sends itself for its own targets) run
 side by side, `Execution:BatchConcurrency` at once, under the same one deadline and answered in the
 order asked. A member the batch does not have (a batch-level `strict`, say) is a 400
@@ -727,7 +732,15 @@ schema documents asks for the member rows with `include: ["shape", "notes", "typ
   `schema`, per service, the revision of the schema document of this host and of every owner that
   answered, the owners those asked included (`null` for a host that publishes none), and `addons`, a
   hash of the asking organisation's addon definitions it read. A caller whose document of a service
-  has another revision loads it again before it reads that service's types.
+  has another revision loads it again before it reads that service's types. On a host with dynamic
+  entities, and for an organisation of which the engine accepted some, there is a third member:
+  `entities`, the revision of the organisation's dynamic entities as the engine accepted them,
+  under the namespace this host registered them for (`{ "analytics": "sha256:…" }`, the hash of
+  their canonical `types` text, which the host publishes). Only this host's are named, never an
+  owner's. It is there whatever entity the request names, and absent on a host without a source
+  and for an organisation of which no dynamic entity is accepted: one without a set, with an empty
+  one, or with one the engine left out whole. A caller that holds a set that is not empty reads the
+  absence as a change and loads the text again.
   `cache.dependsOn` lists the owner services the answer depends
   on, transitive ones included; `cache.complete` is false when something the answer would say is
   missing (an owner did not answer, a limit was hit, the answer was trimmed), and such an answer is
@@ -820,6 +833,8 @@ schema documents asks for the member rows with `include: ["shape", "notes", "typ
 - **`types`**, by reference. `t:<entity>[#item]` names a concrete type: `entity`, `item` (the item
   collection whose element it is), `service` (the service that owns the entity) and
   `schemaRevision` (the revision of that service's schema document; absent when it publishes none).
+  A dynamic entity is in no schema document: its reference carries `entitiesRevision` instead, the
+  `revision.entities` of this host, and its members stand in the organisation's dynamic entities.
   Its members are the entity's property list in that document, walked from the entity: a member
   whose leaf (arrays unwrapped) is an object has that entry's properties as members, unless the
   entry is already on the way from the entity; an item type's members are the paths below its

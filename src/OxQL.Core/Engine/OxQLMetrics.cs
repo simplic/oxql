@@ -31,7 +31,7 @@ public static class OxQLMetrics
     /// <summary>The tag of the route: <see cref="RouteQuery"/>, <see cref="RouteBatch"/> or <see cref="RouteExplain"/>.</summary>
     public const string RouteTag = "route";
 
-    /// <summary>The tag of the entity: an entity id of the host's model, <see cref="UnknownEntity"/> or <see cref="NoEntity"/>.</summary>
+    /// <summary>The tag of the entity: an entity id of the host's model, <see cref="DynamicEntity"/>, <see cref="UnknownEntity"/> or <see cref="NoEntity"/>.</summary>
     public const string EntityTag = "entity";
 
     /// <summary>The tag of how the query ended: <see cref="Ok"/>, a refusal code, <see cref="Cancelled"/> or <see cref="Unbound"/>.</summary>
@@ -57,6 +57,9 @@ public static class OxQLMetrics
 
     /// <summary>The entity of a request that names one the host's model does not have.</summary>
     public const string UnknownEntity = "(unknown)";
+
+    /// <summary>The entity of a request that names a dynamic entity of its organisation, whichever it is.</summary>
+    public const string DynamicEntity = "(dynamic)";
 
     /// <summary>The entity of a request that was refused before the host looked at the entity it names (a body that does not read, a batch refused whole, an explain past its bounds).</summary>
     public const string NoEntity = "(none)";
@@ -96,6 +99,7 @@ public static class OxQLMetrics
     /// <summary>
     /// The entity tag of what a request names: the id of the entity the model resolves it to (a
     /// retired id and, as a contract 1 caller may write it, another case included),
+    /// <see cref="DynamicEntity"/> for a dynamic entity of the organisation,
     /// <see cref="UnknownEntity"/> for a name the model does not have, <see cref="NoEntity"/> for none.
     /// The caller's text is never a tag.
     /// </summary>
@@ -107,8 +111,9 @@ public static class OxQLMetrics
         if (model is null)
             return UnknownEntity;
 
+        // An organisation's own entity is counted under one tag: its id is that organisation's text, and there is no end of them.
         return model.TryResolve(named, out var entity, out _) || model.TryResolve(named.Trim().ToLowerInvariant(), out entity, out _)
-            ? entity.Id
+            ? entity.IsDynamic ? DynamicEntity : entity.Id
             : UnknownEntity;
     }
 

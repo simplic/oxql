@@ -121,6 +121,12 @@ public sealed class EntityDef
     /// <summary>The root type; its members are the entity's own.</summary>
     public TypeDef Root { get; }
 
+    /// <summary>
+    /// True on an entity an organisation's host defined at runtime (<see cref="Dynamic.IDynamicEntitySource"/>):
+    /// it is part of the model of that organisation's requests only.
+    /// </summary>
+    public bool IsDynamic { get; internal set; }
+
     /// <summary>The root path the driver stores under <c>_id</c>, or null when the entity has no stored key (a build finding).</summary>
     public PathDef? Key { get; internal set; }
 
@@ -847,4 +853,60 @@ public static class BuildCodes
     /// it): the member has no value per variant, so it stays in the wire view only.
     /// </summary>
     public const string VariantConstantUnresolved = "variant-constant-unresolved";
+
+    /// <summary>An organisation's dynamic set is not the <c>types</c> object of a schema document; none of it is described.</summary>
+    public const string DynamicSetUnreadable = "dynamic-set-unreadable";
+
+    /// <summary>
+    /// A dynamic entry's id is neither an entity id under the host's namespace nor a structural id
+    /// (<c>t_</c>), or the entry does not say which of the two it is; the entry is left out.
+    /// </summary>
+    public const string DynamicIdInvalid = "dynamic-id-invalid";
+
+    /// <summary>
+    /// A dynamic entity's id is under the host's namespace and its name does not start with the prefix
+    /// the host's dynamic entities carry, or is the prefix and nothing more; the entry is left out.
+    /// <c>Detail</c> is the prefix.
+    /// </summary>
+    public const string DynamicEntityPrefixMissing = "dynamic-entity-prefix-missing";
+
+    /// <summary>A dynamic entry's id is an id, a retired id or a pool id of the host's own model, or the set names it twice; the entry is left out.</summary>
+    public const string DynamicIdTaken = "dynamic-id-taken";
+
+    /// <summary>
+    /// The set has more entities than an organisation may define (<c>Detail</c> is <c>entities</c>), an
+    /// entity has more paths or deeper ones than a dynamic entity may (<c>paths</c>), or the entities
+    /// before it took the paths one composition reads at most (<c>work</c>); the entity is left out.
+    /// </summary>
+    public const string DynamicLimitExceeded = "dynamic-limit-exceeded";
+
+    /// <summary>The set names no collection for a dynamic entity, or one MongoDB does not take; the entity is left out.</summary>
+    public const string DynamicEntityStorageMissing = "dynamic-entity-storage-missing";
+
+    /// <summary>A dynamic entity's key is not the member <c>id</c>, a guid that is never null, stored under <c>_id</c>; the entity is left out.</summary>
+    public const string DynamicEntityKeyInvalid = "dynamic-entity-key-invalid";
+
+    /// <summary>A dynamic entity has no member <c>organizationId</c> that is a guid and never null, so its rows cannot be scoped; the entity is left out.</summary>
+    public const string DynamicEntityScopeInvalid = "dynamic-entity-scope-invalid";
+
+    /// <summary>
+    /// A member of a dynamic entry is not described as the subset asks: its name, its storage name, its
+    /// nullability or one of its texts is missing, misspelled or taken; the entry is left out.
+    /// </summary>
+    public const string DynamicMemberInvalid = "dynamic-member-invalid";
+
+    /// <summary>A member of a dynamic entry has a kind a dynamic entity cannot have, or none; the entry is left out. <c>Detail</c> is the kind.</summary>
+    public const string DynamicKindUnsupported = "dynamic-kind-unsupported";
+
+    /// <summary>
+    /// A dynamic entry uses a part of the document format a dynamic entity cannot have, or states
+    /// what follows from its members other than it follows; the entry is left out. <c>Detail</c> is the member of the format.
+    /// </summary>
+    public const string DynamicFeatureUnsupported = "dynamic-feature-unsupported";
+
+    /// <summary>
+    /// A dynamic entry points at a type that is not a structural type of the same set, that was
+    /// left out, or that holds itself; the entry is left out. <c>Detail</c> is the type.
+    /// </summary>
+    public const string DynamicTypeUnresolved = "dynamic-type-unresolved";
 }

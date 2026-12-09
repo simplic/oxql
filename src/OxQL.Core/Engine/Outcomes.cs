@@ -976,6 +976,18 @@ public sealed record ExplainRevision
     [JsonPropertyName("addons")]
     [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     public string? Addons { get; init; }
+
+    /// <summary>
+    /// The revision of the asking organisation's dynamic entities at this host, under the namespace
+    /// the host registered them for: the revision the host's <c>GET /schema/entities</c> answers that
+    /// organisation with. Only this host's are named, never an owner's. A reader whose set has another
+    /// revision loads it again. Absent when no dynamic entity of the organisation is accepted (it has
+    /// no set, an empty one, or one that was left out whole): a reader that holds a set that is not
+    /// empty reads the absence as a change.
+    /// </summary>
+    [JsonPropertyName("entities")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyDictionary<string, string>? Entities { get; init; }
 }
 
 /// <summary>How an explain answer may be kept.</summary>

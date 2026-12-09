@@ -3,6 +3,7 @@ using OxQL.Core;
 using OxQL.Core.Engine;
 using OxQL.Core.Models;
 using OxQL.Mongo;
+using OxQL.Sample.Dynamic;
 using OxQL.Sample.Models;
 using OxQL.Studio;
 
@@ -36,6 +37,20 @@ builder.Services.AddOxQLScope(httpContext =>
     httpContext is not null && Guid.TryParse(httpContext.Request.Headers["OrganizationId"].FirstOrDefault(), out var organisation)
         ? organisation
         : Guid.Parse("7feec12f-870f-4087-a676-27e411d570a8"));
+
+// ── Dynamic entities (optional) ─────────────────────────────────────────
+// Entities a host defines at runtime, per organisation, queried like the ones declared in code.
+// The Sample reads them from a JSON file when Sample:DynamicEntities:File names one (see
+// dynamic-entities.sample.json); a real host reads what its users defined from its database.
+// "vehicle" is this host's namespace: the first segment of every entity id it has. "ds_" is what the
+// name of every dynamic entity starts with ("vehicle.ds_kpi_daily"), so none is ever taken for an
+// entity declared in code; a host that declares one named so does not start.
+if (builder.Configuration[FileDynamicEntitySource.FileKey] is { Length: > 0 } dynamicEntities)
+{
+    var file = Path.GetFullPath(dynamicEntities, builder.Environment.ContentRootPath);
+
+    builder.Services.AddOxQLDynamicEntities("vehicle", "ds_", _ => new FileDynamicEntitySource(file));
+}
 
 // ── OxQL Studio (dark-mode Monaco query builder at /oxql) ───────────────
 builder.Services.AddOxQLStudio(options =>

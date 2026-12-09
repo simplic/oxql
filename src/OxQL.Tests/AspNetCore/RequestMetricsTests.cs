@@ -120,6 +120,27 @@ public class RequestMetricsTests
         listening.Seen.SelectMany(seen => seen.Tags.Values).Should().NotContain(value => value!.ToString()!.StartsWith("whatever", StringComparison.Ordinal), "what a caller types is never a tag");
     }
 
+    /// <summary>
+    /// A dynamic entity's id is an organisation's text and there is no bound on how many there are
+    /// across organisations, so every one of them is counted under one name.
+    /// </summary>
+    [Fact]
+    public async Task A_dynamic_entity_is_counted_under_one_name_whichever_it_is()
+    {
+        var source = new ProbeDynamicSource().Define(BindHost.Organisation, "v1");
+        using var host = source.Host();
+        using var listening = new Listening();
+
+        (await host.Client().PostAsync(Query, SampleHost.Json("""{ "entityType": "probe.ds_kpi_daily", "pipeline": [{ "page": { "limit": 1 } }] }"""))).StatusCode.Should().Be(HttpStatusCode.OK);
+        await host.Client().PostAsync(Query, SampleHost.Json("""{ "entityType": "probe.ds_kpi_daily", "pipeline": [{ "match": { "nothing": 1 } }] }"""));
+        (await host.Client().PostAsync(Query, SampleHost.Json(Customers))).StatusCode.Should().Be(HttpStatusCode.OK);
+
+        ShouldHaveCounted(listening, "2", "query", OxQLMetrics.DynamicEntity, "ok");
+        ShouldHaveCounted(listening, "2", "query", OxQLMetrics.DynamicEntity, Codes.UnknownPath);
+        ShouldHaveCounted(listening, "2", "query", "probe.customer", "ok");
+        listening.Seen.SelectMany(seen => seen.Tags.Values).Should().NotContain(value => Equals(value, "probe.ds_kpi_daily"));
+    }
+
     [Fact]
     public async Task Each_entry_of_a_batch_is_a_query_of_the_batch_route_and_a_batch_refused_whole_is_counted_once()
     {

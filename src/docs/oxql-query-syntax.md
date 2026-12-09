@@ -27,6 +27,15 @@ means is in
 }
 ```
 
+- `entityType` is an entity of the host's model or, on a host that has them, one of the caller's
+  organisation's **dynamic entities**: an entity defined at runtime, under the same namespace and
+  named with the host's prefix for them (`analytics.ds_trip_cost` on a host whose prefix is `ds_`;
+  no entity of the host's model is named so). It is
+  queried like any other; what it cannot do in this version is join (it declares no reference, so a
+  `lookup` or `resolve` that would reach or leave it is `LOOKUP_NOT_DECLARED` or
+  `RESOLVE_NOT_DECLARED`), and its members have the kinds `string long decimal bool date dateTime
+  guid object array unknown`. An id another organisation defined is `UNKNOWN_ENTITY`, as is every dynamic
+  entity under contract 1. See the README, *Dynamic entities*.
 - A request carries `entityType`, `variables`, `filter`, `pipeline`, `strict`, `onMissing`, `timing` and `maxTimeMs`. Any other top-level member
   is `UNKNOWN_REQUEST_MEMBER` under contract 2. `maxTimeMs` is a ceiling on this request's time in
   milliseconds, under the host's (`Execution:MaxTimeMs`) and, in a batch, under what the batch
@@ -1235,7 +1244,7 @@ POST /oxql/batch
 
 A batch that is accepted answers HTTP 200 with `{ "results": [ … ] }` in order; each entry is a
 full success body or a refusal envelope. `maxTimeMs` bounds the whole batch: the queries run one
-after another, each under what is left, never above the host's ceiling. The batch itself is
+after another, each under what is left when the engine starts on it, never above the host's ceiling. The batch itself is
 refused whole, with 400: more than `MaxBatchQueries` queries (`BATCH_TOO_LARGE`), a member other
 than `queries` and `maxTimeMs` under contract 2 (`UNKNOWN_REQUEST_MEMBER`; `strict` is each
 query's own), a body without a `queries` array (`INVALID_REQUEST_BODY`). An entry the host cannot

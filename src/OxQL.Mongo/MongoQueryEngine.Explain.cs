@@ -82,14 +82,14 @@ public sealed partial class MongoQueryEngine
 
         context = Reaching(context);
 
-        var binding = await new Binder(models.Model, cursors).BindAsync(request.Query, context, explain: true, cancellationToken);
+        var binding = await new Binder(ModelOf(context), cursors).BindAsync(request.Query, context, explain: true, cancellationToken);
 
         // What stops explain before binding stays a refusal: a request without an organisation.
         if (binding is BindOutcome.Failed { Refusal.Status: not 400 } refused)
             return new ExplainOutcome.Refused(refused.Refusal);
 
         var depth = Math.Clamp(request.ShapeDepth ?? context.Options.Explain.DefaultShapeDepth, 1, Math.Max(1, context.Options.Explain.MaxShapeDepth));
-        var types = new ExplainTypes(models.Model, context, binding.Trace, depth, request.IncludesDocs, request.IncludesTypes, models.SchemaRevision, cancellationToken);
+        var types = new ExplainTypes(ModelOf(context), context, binding.Trace, depth, request.IncludesDocs, request.IncludesTypes, models.SchemaRevision, cancellationToken);
 
         // The entity the pipeline entered leads the types, before what the owners answer.
         if (request.IncludesShape && binding.Trace is { } entered)
@@ -430,14 +430,27 @@ public sealed partial class MongoQueryEngine
         // This host's document, and each owner's as its answer named it (its own owners' among them).
         var schema = new SortedDictionary<string, string?>(StringComparer.Ordinal);
 
-        if ((draft.Host ?? models.Model.Entities.Values.FirstOrDefault()?.Namespace) is { } host)
+        // The service this host is: the namespace of the entity entered, else of the host's own entities; of its dynamic ones only where it has none of its own.
+        var host = draft.Host
+            ?? models.Model.Entities.Values.FirstOrDefault()?.Namespace
+            ?? ModelOf(draft.Context).Entities.Values.FirstOrDefault()?.Namespace;
+
+        if (host is not null)
             schema[host] = models.SchemaRevision;
 
         foreach (var (service, named) in draft.Owners.Revisions)
             if (!schema.TryGetValue(service, out var known) || known is null)
                 schema[service] = named;
 
-        var revision = new ExplainRevision { Schema = schema, Addons = draft.Types.AddonRevision() };
+        var revision = new ExplainRevision
+        {
+            Schema = schema,
+            Addons = draft.Types.AddonRevision(),
+            // The dynamic entities are this host's and the asking organisation's: named where it has any, under the namespace they are registered for.
+            Entities = draft.Context.Dynamic is { Entities.Count: > 0 } dynamic
+                ? new Dictionary<string, string>(StringComparer.Ordinal) { [dynamic.Namespace] = dynamic.Revision }
+                : null,
+        };
         var engine = new ExplainEngine
         {
             Version = EngineCapabilities.Version,
@@ -1140,7 +1153,7 @@ public sealed partial class MongoQueryEngine
             var wanted = nodes.Where(pair => pair.Value.Node is ShapeNode.Remote)
                 .SelectMany(pair => UnboundTargets(draft.Request.Query, trace, pair.Value.Stage, pair.Key, (ShapeNode.Remote)pair.Value.Node))
                 .Distinct()
-                .Where(target => !models.Model.TryResolve(target.Entity, out _, out _) && draft.Owners.Knows(target.Entity.Split('.')[0]))
+                .Where(target => !ModelOf(draft.Context).TryResolve(target.Entity, out _, out _) && draft.Owners.Knows(target.Entity.Split('.')[0]))
                 .Select(target => (Service: target.Entity.Split('.')[0], Entry: new JsonObject { ["id"] = "forwarded", ["entity"] = target.Item is null ? target.Entity : target.Entity + "#" + target.Item }, draft.Depth))
                 .ToList();
 
@@ -1181,7 +1194,7 @@ public sealed partial class MongoQueryEngine
                     var hash = named.IndexOf('#', StringComparison.Ordinal);
                     var key = ExplainTypes.TypeKey(named);
 
-                    if (target["remote"]?.GetValue<bool>() != true && models.Model.TryResolve(hash < 0 ? named : named[..hash], out var local, out _))
+                    if (target["remote"]?.GetValue<bool>() != true && ModelOf(draft.Context).TryResolve(hash < 0 ? named : named[..hash], out var local, out _))
                         key = await draft.Types.LocalAsync(local, hash < 0 ? null : named[(hash + 1)..]).ConfigureAwait(false);
 
                     target["type"] = key is not null && draft.Types.Types.ContainsKey(key) ? key : null;
@@ -1458,7 +1471,7 @@ public sealed partial class MongoQueryEngine
                 var key = ExplainTypes.TypeKey(entityId, item);
 
                 // An owner's entity of a request that does not bind was described by its owner before (AliasesAsync).
-                if (models.Model.TryResolve(entityId, out var local, out _))
+                if (ModelOf(draft.Context).TryResolve(entityId, out var local, out _))
                     key = await types.LocalAsync(local, item).ConfigureAwait(false);
 
                 if (key is not null && types.Types.ContainsKey(key))

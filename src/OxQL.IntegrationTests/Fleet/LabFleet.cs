@@ -71,6 +71,18 @@ public sealed class LabFleet : IAsyncDisposable
     /// </summary>
     public AggregateWaves? Waves { get; set; }
 
+    /// <summary>What the name of every dynamic entity of this fleet's services starts with: <c>conformance.ds_kpi</c>.</summary>
+    public const string DynamicPrefix = "ds_";
+
+    /// <summary>
+    /// The dynamic entities of this fleet's services, by service key: a service named here registers the
+    /// source as a host with dynamic entities does, under its own key as the namespace and with
+    /// <see cref="DynamicPrefix"/>. Empty by default:
+    /// no host of the fleet has any. Set before the service's first host starts; what the source holds
+    /// may change at any time.
+    /// </summary>
+    public Dictionary<string, LabDynamicSource> Dynamic { get; } = new(StringComparer.Ordinal);
+
     /// <summary>The aggregates the fleet's hosts ran while <see cref="Waves"/> is set: the service, the entity, and when each started and ended.</summary>
     public ConcurrentQueue<(string Service, string Entity, long Started, long Ended)> Aggregates { get; } = new();
 

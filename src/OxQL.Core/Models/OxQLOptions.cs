@@ -39,6 +39,9 @@ public sealed class OxQLOptions
     /// <summary>What the host checks when it starts.</summary>
     public StartupOptions Startup { get; set; } = new();
 
+    /// <summary>The entities a host defines at runtime, per organisation.</summary>
+    public DynamicOptions Dynamic { get; set; } = new();
+
     /// <inheritdoc cref="LimitOptions.MaxPageSize"/>
     public int MaxPageSize { get => Limits.MaxPageSize; set => Limits.MaxPageSize = value; }
 
@@ -645,6 +648,43 @@ public sealed class CacheOptions
     /// waiting for the call's budget again; afterwards the owner is called again. 0 remembers nothing.
     /// </summary>
     public int OwnerUnavailableTtlSeconds { get; set; } = 5;
+}
+
+/// <summary>
+/// The bounds of the entities a host defines at runtime, per organisation
+/// (<see cref="OxQL.Model.Dynamic.IDynamicEntitySource"/>). They apply on a host that registers such a
+/// source and nowhere else.
+/// </summary>
+public sealed class DynamicOptions
+{
+    /// <summary>
+    /// The most dynamic entities one organisation has. The entities are taken in the order of their
+    /// ids, and one that is left out for another reason takes no place; the ones past the limit are
+    /// left out.
+    /// </summary>
+    public int MaxEntities { get; set; } = 200;
+
+    /// <summary>
+    /// The most paths one dynamic entity has; an entity with more is left out, and reading it stops there.
+    /// One composition reads at most <c>2 x MaxEntities x MaxPaths</c> paths over all the entities of a
+    /// set, the ones it leaves out included; the entities past that are left out unread.
+    /// </summary>
+    public int MaxPaths { get; set; } = 1_000;
+
+    /// <summary>
+    /// How many organisations' composed models a host keeps, the ones used last. An organisation
+    /// past it is composed again on its next request, which reads its set from the host's source.
+    /// An organisation whose set is being read is never dropped, so a host is above this for as long
+    /// as more reads run at once than it keeps.
+    /// </summary>
+    public int CachedOrganisations { get; set; } = 256;
+
+    /// <summary>
+    /// How long the host's source may take to answer, in milliseconds, for the cache key and for the
+    /// set each. Past it the request fails as it does when the source throws, and so do the requests
+    /// that waited for the same read. Zero or less: no deadline.
+    /// </summary>
+    public int ReadTimeoutMs { get; set; } = 10_000;
 }
 
 /// <summary>The checks a host runs when it starts.</summary>

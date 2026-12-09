@@ -1067,6 +1067,45 @@ name as an alias makes it unique against the row's roots itself.
 `excluded`. `elements` resolves a reference inside a collection that is not unwound; without it such
 a path is refused (`RESOLVE_ON_COLLECTION`).
 
+## Dynamic entities
+
+An entity an organisation's host defined at runtime (the README, *Dynamic entities*) follows every
+rule of this document for the kinds it can have, with nothing of its own:
+
+- **Ids.** A dynamic entity's id is `<namespace>.<prefix><rest>`: the host's namespace, the prefix
+  the host registered for its dynamic entities (`[a-z][a-z0-9_]*`, at most 16 characters) and a
+  rest that is not empty. No entity the host declares in code is named so (a host that declares one
+  does not start), so an id says which of the two it is. An entry of a set whose name has no prefix
+  is left out with `dynamic-entity-prefix-missing`, and a request that names it is `UNKNOWN_ENTITY`
+  like any id the organisation does not have.
+
+- **Kinds and storage.** `string`, `long`, `decimal`, `bool`, `date`, `dateTime` and `guid` are
+  stored and compared as *Storage representations per kind* says of a member without a declared
+  representation: a string, an Int64 (any numeric type compares by value), a Decimal128 (text is
+  matched by equality while `DecimalMode` is `tolerant`), a boolean, a BSON date, a binary guid of
+  subtype 4. A `date` is a BSON date at 00:00:00.000 UTC of its calendar day, never text: its
+  operand is `YYYY-MM-DD` and is compared as that instant, and a row answers the UTC day of what is
+  stored. A row stored at another time of day is therefore read as the UTC day it falls on, is not
+  matched by `eq` or `in` on that day, and is a group and a value of its own beside the rows of
+  that day; nothing tolerates or reports it, so the host writes midnight UTC. An `object` is its
+  structural type's members, an `array` is a collection of its
+  element (a path through it means "some element", `any` and `unwind` apply), and an `unknown`
+  member is projected by its stored type and takes `exists` only (`NOT_FILTERABLE`,
+  `NOT_SORTABLE`).
+- **Null and absent, sorting, paging, grouping, values** are as for any entity: `eq null` finds a
+  stored `null` and a missing member, both sort first ascending, the key `id` breaks every tie, and
+  a cursor walks every row once.
+- **Scope.** The entity's rows are matched on its `organizationId` before anything else, also where
+  two organisations' rows lie in one collection.
+- **Changes.** A request binds against the set as its organisation's host has it when the request
+  arrives: the host is asked once per request, so every query of a batch binds against the same
+  set. A set that changes while the engine reads it is read again, so what a request binds against
+  is a set the host had, under the key the host named for it; a key that names an earlier set again
+  (a change that was undone) binds against that set and no other. A member that was added binds from the next request on; a cursor cut before stays valid
+  as long as what it was cut for (the entity, the sort, the conditions) still binds. A member or an
+  entity that was taken away is `UNKNOWN_PATH` or `UNKNOWN_ENTITY` from then on.
+- **Joins.** None: a dynamic entity declares no reference in this version.
+
 ## Outcomes and data loss
 
 Every slot of a join (a row, or an element under `elements`) ends in one outcome:

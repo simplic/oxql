@@ -12,7 +12,7 @@ public sealed record KpiLeg(decimal Km, string Note);
 public sealed record KpiRoute(string From, long Stops, decimal Lat, decimal Lon);
 
 /// <summary>
-/// One designed row of the dynamic entity <c>conformance.kpi</c>. A value that is <c>null</c> is
+/// One designed row of the dynamic entity <c>conformance.ds_kpi</c>. A value that is <c>null</c> is
 /// stored as <c>null</c> unless <see cref="Absent"/> names its member, in which case the document
 /// does not hold it: the operators tell the two apart only by <c>exists</c>.
 /// </summary>
@@ -46,9 +46,9 @@ public sealed record KpiRow(
 /// </summary>
 public static class KpiCorpus
 {
-    public const string Kpi = "conformance.kpi";
+    public const string Kpi = "conformance.ds_kpi";
 
-    public const string Weekly = "conformance.kpi_weekly";
+    public const string Weekly = "conformance.ds_kpi_weekly";
 
     public const string KpiCollection = "dyn_kpi";
 
@@ -160,7 +160,7 @@ public static class KpiCorpus
         """;
 
     private const string WeeklyEntry = """
-          "conformance.kpi_weekly": {
+          "conformance.ds_kpi_weekly": {
             "displayName": "Weekly KPI",
             "entity": true,
             "properties": [
@@ -173,10 +173,10 @@ public static class KpiCorpus
           }
         """;
 
-    /// <summary>The <c>conformance.kpi</c> entry with <paramref name="extra"/> members after the designed ones.</summary>
+    /// <summary>The <c>conformance.ds_kpi</c> entry with <paramref name="extra"/> members after the designed ones.</summary>
     public static string KpiEntry(string extra = "") =>
         $$"""
-          "conformance.kpi": {
+          "conformance.ds_kpi": {
             "displayName": "KPI",
             "entity": true,
             "properties": [

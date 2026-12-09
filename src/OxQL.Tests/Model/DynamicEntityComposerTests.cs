@@ -19,16 +19,16 @@ namespace OxQL.Tests.Model;
 /// </summary>
 public class DynamicEntityComposerTests
 {
-    private const string Kpi = "probe.kpi_daily";
+    private const string Kpi = "probe.ds_kpi_daily";
 
-    private static readonly DynamicEntityOptions Options = new() { Namespace = "probe" };
+    private static readonly DynamicEntityOptions Options = new() { Namespace = "probe", Prefix = "ds_" };
 
     private static readonly EntityModel Host = ProbeModel.Document();
 
     /// <summary>One entity that uses every kind of the subset, and the two structural types it holds.</summary>
     private const string Full = """
         {
-          "probe.kpi_daily": {
+          "probe.ds_kpi_daily": {
             "displayName": "Daily KPI",
             "description": "One row per day and vehicle.",
             "entity": true,
@@ -267,7 +267,7 @@ public class DynamicEntityComposerTests
         var composition = Compose(Full);
 
         composition.Types.Should().Be(
-            """{"probe.kpi_daily":{"displayName":"Daily KPI","description":"One row per day and vehicle.","entity":true,"aliases":[],"key":["id"],"display":"name","extendable":false,"queryable":true,"notFilterable":[],"notSortable":[],"items":[],"properties":["""
+            """{"probe.ds_kpi_daily":{"displayName":"Daily KPI","description":"One row per day and vehicle.","entity":true,"aliases":[],"key":["id"],"display":"name","extendable":false,"queryable":true,"notFilterable":[],"notSortable":[],"items":[],"properties":["""
             + """{"name":"id","kind":"guid","nullable":false},"""
             + """{"name":"organizationId","kind":"guid","nullable":false},"""
             + """{"name":"name","storageName":"name","kind":"string","nullable":true,"displayName":"Title","constraints":{"maxLength":80}},"""
@@ -422,15 +422,18 @@ public class DynamicEntityComposerTests
     }
 
     [Theory]
-    [InlineData("probe.Kpi")]
-    [InlineData("probe.kpi-daily")]
+    [InlineData("probe.ds_Kpi")]
+    [InlineData("probe.ds_kpi-daily")]
     [InlineData("probe.")]
-    [InlineData("probe..kpi")]
+    [InlineData("probe..ds_kpi")]
+    [InlineData("probe.ds_kpi.")]
+    [InlineData("probe.ds_kpi..daily")]
     [InlineData("probe.1kpi")]
+    [InlineData("probe.Kpi")]
     [InlineData("probe")]
-    [InlineData("kpi_daily")]
-    [InlineData("other.kpi_daily")]
-    [InlineData("probes.kpi_daily")]
+    [InlineData("ds_kpi_daily")]
+    [InlineData("other.ds_kpi_daily")]
+    [InlineData("probes.ds_kpi_daily")]
     [InlineData("t_")]
     [InlineData("t_Stop")]
     [InlineData("T_stop")]
@@ -445,20 +448,129 @@ public class DynamicEntityComposerTests
     [Fact]
     public void An_id_of_more_than_two_segments_is_an_entity_id()
     {
-        var composition = Changed(types => types["probe.kpi.daily_2"] = types[Kpi]!.DeepClone(), Storage(Kpi, "probe.kpi.daily_2"));
+        var composition = Changed(types => types["probe.ds_kpi.daily_2"] = types[Kpi]!.DeepClone(), Storage(Kpi, "probe.ds_kpi.daily_2"));
 
         composition.Findings.Should().BeEmpty();
-        composition.Entities.Should().Equal("probe.kpi.daily_2", Kpi);
+        composition.Entities.Should().Equal("probe.ds_kpi.daily_2", Kpi);
     }
 
+    [Theory]
+    [InlineData("probe.kpi_daily", "the name has no prefix")]
+    [InlineData("probe.kpi.ds_daily", "the prefix is not where the name begins")]
+    [InlineData("probe.ds_", "the name is the prefix and nothing more")]
+    [InlineData("probe.ds_.daily", "the first segment is the prefix and nothing more")]
+    [InlineData("probe.ds", "the name is a part of the prefix")]
+    [InlineData("probe.d_s_kpi", "the name starts with something like the prefix")]
+    [InlineData("probe.xds_kpi", "the prefix is inside the name")]
+    [InlineData("probe.order", "an entity of the host is no dynamic one, and says so before it is said to be taken")]
+    [InlineData("probe.orders_old", "and so is a retired id of the host")]
+    public void An_entity_whose_name_does_not_start_with_the_prefix_is_left_out_and_its_neighbours_stay(string id, string because)
+    {
+        var composition = Changed(types =>
+            {
+                types[id] = types[Kpi]!.DeepClone();
+                types["probe.ds_kpi_other"] = types[Kpi]!.DeepClone();
+            },
+            Storage(Kpi, id, "probe.ds_kpi_other"));
+
+        composition.Entities.Should().Equal([Kpi, "probe.ds_kpi_other"], because);
+        composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding =>
+            finding.Code == BuildCodes.DynamicEntityPrefixMissing && finding.Target == id && finding.Detail == "ds_" && finding.Message.Contains("'probe.ds_<name>'"));
+
+        // The host's own model is as it was: its entities by reference, and no entry under the id that was left out.
+        composition.Model.Entities["probe.order"].Should().BeSameAs(Host.Entities["probe.order"]);
+        composition.Model.Entities.Keys.Should().BeEquivalentTo(Host.Entities.Keys.Append(Kpi).Append("probe.ds_kpi_other"));
+        composition.Types.Should().NotContain($"\"{id}\"");
+    }
+
+    [Fact]
+    public void An_entry_without_the_prefix_has_that_one_finding_whatever_else_it_breaks()
+    {
+        // No scope, an unsupported kind, no storage, a member of the format outside the subset: the id is judged first.
+        var composition = Compose(FullAnd("probe.kpi_broken", """
+            { "entity": true, "snapshotOf": "probe.customer", "properties": [ { "name": "id", "storageName": "_id", "kind": "double", "nullable": false } ] }
+            """));
+
+        composition.Entities.Should().Equal(Kpi);
+        composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding =>
+            finding.Code == BuildCodes.DynamicEntityPrefixMissing && finding.Target == "probe.kpi_broken");
+    }
+
+    [Fact]
+    public void A_structural_type_carries_no_prefix_and_a_set_of_entries_without_it_is_the_hosts_own_model()
+    {
+        // t_kpiRoute and t_kpiStop are structural ids as before; only an entity is named with the prefix.
+        Compose(Full).Model.TypePool.Keys.Should().Contain(["t_kpiRoute", "t_kpiStop"]);
+
+        var composition = Compose(Full.Replace("probe.ds_kpi_daily", "probe.kpi_daily", StringComparison.Ordinal), Storage("probe.kpi_daily"));
+
+        composition.Model.Should().BeSameAs(Host);
+        composition.Entities.Should().BeEmpty();
+        composition.Types.Should().Be("{}");
+        composition.Findings.Should().ContainSingle().Which.Code.Should().Be(BuildCodes.DynamicEntityPrefixMissing);
+    }
+
+    [Theory]
+    [InlineData("ds_", "probe.ds_kpi_daily")]
+    [InlineData("d", "probe.ds_kpi_daily")]
+    [InlineData("ds_kpi_dail", "probe.ds_kpi_daily")]
+    [InlineData("a234567890123456", "probe.a234567890123456x")]
+    [InlineData("t_", "probe.t_kpi")]
+    public void The_prefix_is_the_hosts_to_choose_and_the_composition_names_it(string prefix, string id)
+    {
+        var composition = DynamicEntityComposer.Compose(
+            Host,
+            Set(Full.Replace("probe.ds_kpi_daily", id, StringComparison.Ordinal), Storage(id)),
+            Options with { Prefix = prefix });
+
+        composition.Findings.Should().BeEmpty();
+        composition.Entities.Should().Equal(id);
+        composition.Namespace.Should().Be("probe");
+        composition.Prefix.Should().Be(prefix);
+    }
+
+    [Fact]
+    public void A_composition_that_accepts_nothing_names_the_prefix_too()
+    {
+        Compose("{}").Prefix.Should().Be("ds_");
+        Compose("[]").Prefix.Should().Be("ds_");
+    }
+
+    [Fact]
+    public void A_name_of_the_prefix_and_sixty_four_characters_is_an_entity_id()
+    {
+        // The longest key a host of this design names an entity by, behind the prefix.
+        var id = "probe.ds_" + new string('k', 63) + "9";
+        var composition = Compose(Full.Replace("probe.ds_kpi_daily", id, StringComparison.Ordinal), Storage(id));
+
+        composition.Findings.Should().BeEmpty();
+        composition.Entities.Should().Equal(id);
+        composition.Model.Entities[id].Id.Should().HaveLength("probe.".Length + 3 + 64);
+        composition.Types.Should().StartWith($"{{\"{id}\":");
+    }
+
+    /// <summary>
+    /// The second line of defence: a host is refused when one of its own entities is named with the prefix
+    /// (<c>DynamicEntityModels</c>), and the composer, which is handed any model, still takes no id of it.
+    /// The probe host's <c>order</c> and its retired <c>orders_old</c> start with <c>or</c>.
+    /// </summary>
     [Theory]
     [InlineData("probe.order", "an entity of the host")]
     [InlineData("probe.orders_old", "a retired id of the host")]
     public void An_entity_id_the_hosts_model_has_is_left_out(string id, string because)
     {
-        var composition = Changed(types => types[id] = types[Kpi]!.DeepClone(), Storage(Kpi, id));
+        var composition = DynamicEntityComposer.Compose(
+            Host,
+            Set(JsonNode.Parse(Full)!.AsObject().With(types =>
+                {
+                    types[id] = types[Kpi]!.DeepClone();
+                    types["probe.or_kpi"] = types[Kpi]!.DeepClone();
+                    types.Remove(Kpi);
+                }),
+                Storage(id, "probe.or_kpi")),
+            Options with { Prefix = "or" });
 
-        composition.Entities.Should().Equal(new[] { Kpi }, because);
+        composition.Entities.Should().Equal(new[] { "probe.or_kpi" }, because);
         composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding => finding.Code == BuildCodes.DynamicIdTaken && finding.Target == id);
         composition.Model.Entities["probe.order"].Should().BeSameAs(Host.Entities["probe.order"]);
     }
@@ -629,7 +741,7 @@ public class DynamicEntityComposerTests
     [Theory]
     [InlineData(null)]
     [InlineData("#/types/probe.order")]
-    [InlineData("#/types/probe.kpi_daily")]
+    [InlineData("#/types/probe.ds_kpi_daily")]
     [InlineData("#/definitions/t_kpiStop")]
     public void An_object_points_at_a_structural_type(string? pointer)
     {
@@ -742,8 +854,8 @@ public class DynamicEntityComposerTests
     }
 
     [Theory]
-    [InlineData("aliases", """["probe.kpi_old"]""")]
-    [InlineData("aliases", "\"probe.kpi_old\"")]
+    [InlineData("aliases", """["probe.ds_kpi_old"]""")]
+    [InlineData("aliases", "\"probe.ds_kpi_old\"")]
     [InlineData("extendable", "true")]
     [InlineData("queryable", "false")]
     [InlineData("notFilterable", """["name"]""")]
@@ -912,16 +1024,16 @@ public class DynamicEntityComposerTests
         var composition = Changed(
             types =>
             {
-                types["probe.kpi_broken"] = types[Kpi]!.DeepClone();
-                types["probe.kpi_other"] = types[Kpi]!.DeepClone();
-                Property(types, "probe.kpi_broken", "trips")["kind"] = "int";
+                types["probe.ds_kpi_broken"] = types[Kpi]!.DeepClone();
+                types["probe.ds_kpi_other"] = types[Kpi]!.DeepClone();
+                Property(types, "probe.ds_kpi_broken", "trips")["kind"] = "int";
             },
-            Storage(Kpi, "probe.kpi_broken", "probe.kpi_other"));
+            Storage(Kpi, "probe.ds_kpi_broken", "probe.ds_kpi_other"));
 
-        composition.Entities.Should().Equal(Kpi, "probe.kpi_other");
+        composition.Entities.Should().Equal(Kpi, "probe.ds_kpi_other");
         composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding =>
-            finding.Code == BuildCodes.DynamicKindUnsupported && finding.Target == "probe.kpi_broken#trips");
-        composition.Model.Entities.Should().NotContainKey("probe.kpi_broken");
+            finding.Code == BuildCodes.DynamicKindUnsupported && finding.Target == "probe.ds_kpi_broken#trips");
+        composition.Model.Entities.Should().NotContainKey("probe.ds_kpi_broken");
         composition.Types.Should().NotContain("kpi_broken");
     }
 
@@ -931,7 +1043,7 @@ public class DynamicEntityComposerTests
         var composition = Changed(
             types =>
             {
-                types["probe.kpi_flat"] = new JsonObject
+                types["probe.ds_kpi_flat"] = new JsonObject
                 {
                     ["entity"] = true,
                     ["properties"] = new JsonArray(
@@ -942,16 +1054,16 @@ public class DynamicEntityComposerTests
                 // The entity reaches the stop directly and through the route.
                 Property(types, "t_kpiStop", "city").Remove("storageName");
             },
-            Storage(Kpi, "probe.kpi_flat"));
+            Storage(Kpi, "probe.ds_kpi_flat"));
 
-        composition.Entities.Should().Equal("probe.kpi_flat");
+        composition.Entities.Should().Equal("probe.ds_kpi_flat");
         composition.Findings.Select(finding => (finding.Code, finding.Target, finding.Detail)).Should().Equal(
             (BuildCodes.DynamicMemberInvalid, "t_kpiStop#city", null),
             (BuildCodes.DynamicTypeUnresolved, Kpi, "t_kpiRoute"));
-        composition.Model.Entities["probe.kpi_flat"].Path("organizationId")!.Storage.Should().Be("org");
+        composition.Model.Entities["probe.ds_kpi_flat"].Path("organizationId")!.Storage.Should().Be("org");
         composition.Model.TypePool.Should().NotContainKey("t_kpiRoute").And.NotContainKey("t_kpiStop");
         composition.Types.Should().Be(
-            """{"probe.kpi_flat":{"entity":true,"aliases":[],"key":["id"],"extendable":false,"queryable":true,"notFilterable":[],"notSortable":[],"items":[],"properties":[{"name":"id","kind":"guid","nullable":false},{"name":"organizationId","storageName":"org","kind":"guid","nullable":false}]}}""");
+            """{"probe.ds_kpi_flat":{"entity":true,"aliases":[],"key":["id"],"extendable":false,"queryable":true,"notFilterable":[],"notSortable":[],"items":[],"properties":[{"name":"id","kind":"guid","nullable":false},{"name":"organizationId","storageName":"org","kind":"guid","nullable":false}]}}""");
     }
 
     [Fact]
@@ -972,17 +1084,17 @@ public class DynamicEntityComposerTests
             Set(
                 JsonNode.Parse(Full)!.AsObject().With(types =>
                 {
-                    types["probe.kpi_a"] = types[Kpi]!.DeepClone();
-                    types["probe.kpi_z"] = types[Kpi]!.DeepClone();
-                    types["probe.kpi_0"] = "broken";
+                    types["probe.ds_kpi_a"] = types[Kpi]!.DeepClone();
+                    types["probe.ds_kpi_z"] = types[Kpi]!.DeepClone();
+                    types["probe.ds_kpi_0"] = "broken";
                 }),
-                Storage(Kpi, "probe.kpi_a", "probe.kpi_z")),
+                Storage(Kpi, "probe.ds_kpi_a", "probe.ds_kpi_z")),
             Options with { MaxEntities = 2 });
 
-        composition.Entities.Should().Equal("probe.kpi_a", Kpi);
+        composition.Entities.Should().Equal("probe.ds_kpi_a", Kpi);
         composition.Findings.Select(finding => (finding.Code, finding.Target, finding.Detail)).Should().Equal(
-            (BuildCodes.DynamicMemberInvalid, "probe.kpi_0", null),
-            (BuildCodes.DynamicLimitExceeded, "probe.kpi_z", "entities"));
+            (BuildCodes.DynamicMemberInvalid, "probe.ds_kpi_0", null),
+            (BuildCodes.DynamicLimitExceeded, "probe.ds_kpi_z", "entities"));
     }
 
     [Fact]
@@ -991,21 +1103,21 @@ public class DynamicEntityComposerTests
         var composition = DynamicEntityComposer.Compose(
             Host,
             Set(
-                JsonNode.Parse(Full)!.AsObject().With(types => types["probe.kpi_flat"] = new JsonObject
+                JsonNode.Parse(Full)!.AsObject().With(types => types["probe.ds_kpi_flat"] = new JsonObject
                 {
                     ["entity"] = true,
                     ["properties"] = new JsonArray(
                         new JsonObject { ["name"] = "id", ["storageName"] = "_id", ["kind"] = "guid", ["nullable"] = false },
                         new JsonObject { ["name"] = "organizationId", ["storageName"] = "org", ["kind"] = "guid", ["nullable"] = false }),
                 }),
-                Storage(Kpi, "probe.kpi_flat")),
+                Storage(Kpi, "probe.ds_kpi_flat")),
             Options with { MaxPaths = 20 });
 
-        composition.Entities.Should().Equal("probe.kpi_flat");
+        composition.Entities.Should().Equal("probe.ds_kpi_flat");
         composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding =>
             finding.Code == BuildCodes.DynamicLimitExceeded && finding.Target == Kpi && finding.Detail == "paths");
-        composition.Model.TypePool.Keys.Should().Equal(Host.TypePool.Keys.Append("probe.kpi_flat").Order(StringComparer.Ordinal));
-        composition.Types.Should().StartWith("{\"probe.kpi_flat\":").And.NotContain("t_kpi");
+        composition.Model.TypePool.Keys.Should().Equal(Host.TypePool.Keys.Append("probe.ds_kpi_flat").Order(StringComparer.Ordinal));
+        composition.Types.Should().StartWith("{\"probe.ds_kpi_flat\":").And.NotContain("t_kpi");
 
         DynamicEntityComposer.Compose(Host, Set(Full), Options with { MaxPaths = 21 }).Findings.Should().BeEmpty("the entity has 21 paths");
     }
@@ -1032,14 +1144,14 @@ public class DynamicEntityComposerTests
         var composition = DynamicEntityComposer.Compose(
             Host,
             Set(
-                $$"""{ "probe.a_wide": {{Flat(10)}}, "probe.b": {{Flat()}}, "probe.c": {{Flat()}}, "probe.d": {{Flat()}} }""",
-                Storage("probe.a_wide", "probe.b", "probe.c", "probe.d")),
+                $$"""{ "probe.ds_a_wide": {{Flat(10)}}, "probe.ds_b": {{Flat()}}, "probe.ds_c": {{Flat()}}, "probe.ds_d": {{Flat()}} }""",
+                Storage("probe.ds_a_wide", "probe.ds_b", "probe.ds_c", "probe.ds_d")),
             Options with { MaxEntities = 2, MaxPaths = 5 });
 
-        composition.Entities.Should().Equal(["probe.b", "probe.c"], "the limit counts the entities that are accepted");
+        composition.Entities.Should().Equal(["probe.ds_b", "probe.ds_c"], "the limit counts the entities that are accepted");
         composition.Findings.Select(finding => (finding.Code, finding.Target, finding.Detail)).Should().Equal(
-            (BuildCodes.DynamicLimitExceeded, "probe.a_wide", "paths"),
-            (BuildCodes.DynamicLimitExceeded, "probe.d", "entities"));
+            (BuildCodes.DynamicLimitExceeded, "probe.ds_a_wide", "paths"),
+            (BuildCodes.DynamicLimitExceeded, "probe.ds_d", "entities"));
     }
 
     [Fact]
@@ -1048,29 +1160,29 @@ public class DynamicEntityComposerTests
         // An id that cannot be read, an entry that breaks a rule of its own, then what leaves whole entities out, by id whichever rule it was.
         var entries = new[]
         {
-            $$""" "probe.f_storage": {{Flat()}} """,
-            $$""" "probe.e_type": {{Flat(properties: """, { "name": "held", "storageName": "held", "kind": "object", "type": "#/types/t_gone", "nullable": true }""")}} """,
-            $$""" "probe.d": {{Flat()}} """,
-            $$""" "probe.c_wide": {{Flat(10)}} """,
-            $$""" "probe.b_kind": {{Flat(properties: """, { "name": "ratio", "storageName": "ratio", "kind": "double", "nullable": true }""")}} """,
-            $$""" "probe.a": {{Flat()}} """,
-            $$""" "probe.g": {{Flat()}} """,
-            $$""" "probe.x\ud800": {{Flat()}} """,
+            $$""" "probe.ds_f_storage": {{Flat()}} """,
+            $$""" "probe.ds_e_type": {{Flat(properties: """, { "name": "held", "storageName": "held", "kind": "object", "type": "#/types/t_gone", "nullable": true }""")}} """,
+            $$""" "probe.ds_d": {{Flat()}} """,
+            $$""" "probe.ds_c_wide": {{Flat(10)}} """,
+            $$""" "probe.ds_b_kind": {{Flat(properties: """, { "name": "ratio", "storageName": "ratio", "kind": "double", "nullable": true }""")}} """,
+            $$""" "probe.ds_a": {{Flat()}} """,
+            $$""" "probe.ds_g": {{Flat()}} """,
+            $$""" "probe.ds_x\ud800": {{Flat()}} """,
         };
-        var storage = Storage("probe.a", "probe.b_kind", "probe.c_wide", "probe.d", "probe.e_type", "probe.g");
+        var storage = Storage("probe.ds_a", "probe.ds_b_kind", "probe.ds_c_wide", "probe.ds_d", "probe.ds_e_type", "probe.ds_g");
         var options = Options with { MaxEntities = 2, MaxPaths = 5 };
 
         var forwards = DynamicEntityComposer.Compose(Host, Set("{" + string.Join(",", entries) + "}", storage), options);
         var backwards = DynamicEntityComposer.Compose(Host, Set("{" + string.Join(",", entries.Reverse()) + "}", storage), options);
 
-        forwards.Entities.Should().Equal("probe.a", "probe.d");
+        forwards.Entities.Should().Equal("probe.ds_a", "probe.ds_d");
         forwards.Findings.Select(finding => (finding.Code, finding.Target, finding.Detail)).Should().Equal(
             (BuildCodes.DynamicIdInvalid, "probe", null),
-            (BuildCodes.DynamicKindUnsupported, "probe.b_kind#ratio", "double"),
-            (BuildCodes.DynamicLimitExceeded, "probe.c_wide", "paths"),
-            (BuildCodes.DynamicTypeUnresolved, "probe.e_type", "t_gone"),
-            (BuildCodes.DynamicEntityStorageMissing, "probe.f_storage", null),
-            (BuildCodes.DynamicLimitExceeded, "probe.g", "entities"));
+            (BuildCodes.DynamicKindUnsupported, "probe.ds_b_kind#ratio", "double"),
+            (BuildCodes.DynamicLimitExceeded, "probe.ds_c_wide", "paths"),
+            (BuildCodes.DynamicTypeUnresolved, "probe.ds_e_type", "t_gone"),
+            (BuildCodes.DynamicEntityStorageMissing, "probe.ds_f_storage", null),
+            (BuildCodes.DynamicLimitExceeded, "probe.ds_g", "entities"));
         backwards.Findings.Should().Equal(forwards.Findings);
         backwards.Types.Should().Be(forwards.Types);
     }
@@ -1094,11 +1206,11 @@ public class DynamicEntityComposerTests
     public void A_text_the_json_reader_refuses_leaves_out_the_entry_it_stands_in_and_no_other(string before, string properties)
     {
         // Half of a surrogate pair, written as an escape: valid JSON, and no text.
-        var composition = Compose(FullAnd("probe.kpi_broken", Flat(before: before, properties: properties)), Storage(Kpi, "probe.kpi_broken"));
+        var composition = Compose(FullAnd("probe.ds_kpi_broken", Flat(before: before, properties: properties)), Storage(Kpi, "probe.ds_kpi_broken"));
 
         composition.Entities.Should().Equal(Kpi);
         composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding =>
-            finding.Code == BuildCodes.DynamicMemberInvalid && finding.Target.StartsWith("probe.kpi_broken", StringComparison.Ordinal));
+            finding.Code == BuildCodes.DynamicMemberInvalid && finding.Target.StartsWith("probe.ds_kpi_broken", StringComparison.Ordinal));
         composition.Types.Should().Be(Compose(Full).Types);
     }
 
@@ -1106,10 +1218,10 @@ public class DynamicEntityComposerTests
     public void Such_a_text_in_a_structural_type_leaves_out_the_type_and_the_entities_that_hold_it()
     {
         var composition = Compose(
-            FullAnd("probe.kpi_flat", Flat()).Replace("\"description\": \"Where the day went.\"", "\"description\": \"\\udfff\"", StringComparison.Ordinal),
-            Storage(Kpi, "probe.kpi_flat"));
+            FullAnd("probe.ds_kpi_flat", Flat()).Replace("\"description\": \"Where the day went.\"", "\"description\": \"\\udfff\"", StringComparison.Ordinal),
+            Storage(Kpi, "probe.ds_kpi_flat"));
 
-        composition.Entities.Should().Equal("probe.kpi_flat");
+        composition.Entities.Should().Equal("probe.ds_kpi_flat");
         composition.Findings.Select(finding => (finding.Code, finding.Target, finding.Detail)).Should().Equal(
             (BuildCodes.DynamicMemberInvalid, "t_kpiRoute", "description"),
             (BuildCodes.DynamicTypeUnresolved, Kpi, "t_kpiRoute"));
@@ -1118,7 +1230,7 @@ public class DynamicEntityComposerTests
     [Fact]
     public void An_id_the_json_reader_refuses_leaves_out_its_entry_and_names_the_set()
     {
-        var composition = Compose(FullAnd("probe.b\\ud800", Flat()));
+        var composition = Compose(FullAnd("probe.ds_b\\ud800", Flat()));
 
         composition.Entities.Should().Equal(Kpi);
         composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding => finding.Code == BuildCodes.DynamicIdInvalid && finding.Target == "probe");
@@ -1208,8 +1320,8 @@ public class DynamicEntityComposerTests
     {
         var types = new JsonObject
         {
-            ["probe.kpi_deep"] = JsonNode.Parse(Flat(properties: """, { "name": "next", "storageName": "next", "kind": "object", "type": "#/types/t_c0", "nullable": true }""")),
-            ["probe.kpi_flat"] = JsonNode.Parse(Flat()),
+            ["probe.ds_kpi_deep"] = JsonNode.Parse(Flat(properties: """, { "name": "next", "storageName": "next", "kind": "object", "type": "#/types/t_c0", "nullable": true }""")),
+            ["probe.ds_kpi_flat"] = JsonNode.Parse(Flat()),
         };
 
         for (var index = 0; index < length; index++)
@@ -1220,7 +1332,7 @@ public class DynamicEntityComposerTests
                     : new JsonObject { ["name"] = "leaf", ["storageName"] = "leaf", ["kind"] = "string", ["nullable"] = true }),
             };
 
-        return Set(types, Storage("probe.kpi_deep", "probe.kpi_flat"));
+        return Set(types, Storage("probe.ds_kpi_deep", "probe.ds_kpi_flat"));
     }
 
     [Theory]
@@ -1236,27 +1348,27 @@ public class DynamicEntityComposerTests
         if (refused is null)
         {
             composition.Findings.Should().BeEmpty("the leaf is the 32nd segment, the deepest a path goes");
-            composition.Entities.Should().Equal("probe.kpi_deep", "probe.kpi_flat");
+            composition.Entities.Should().Equal("probe.ds_kpi_deep", "probe.ds_kpi_flat");
             return;
         }
 
-        composition.Entities.Should().Equal("probe.kpi_flat");
+        composition.Entities.Should().Equal("probe.ds_kpi_flat");
         composition.Findings.Should().ContainSingle().Which.Should().Match<BuildFinding>(finding =>
-            finding.Code == BuildCodes.DynamicLimitExceeded && finding.Target == "probe.kpi_deep" && finding.Detail == refused);
+            finding.Code == BuildCodes.DynamicLimitExceeded && finding.Target == "probe.ds_kpi_deep" && finding.Detail == refused);
     }
 
     [Theory]
     [InlineData("t_c0")]
     [InlineData("t_c99999")]
     [InlineData("t_missing")]
-    [InlineData("probe.kpi_flat")]
+    [InlineData("probe.ds_kpi_flat")]
     public void A_type_at_the_end_of_a_long_chain_that_cannot_be_held_takes_out_everything_above_it(string last)
     {
         // A circle through the whole chain, a type that holds itself, one that is not there, and an entity.
         var composition = DynamicEntityComposer.Compose(Host, Chain(100_000, last), Options);
 
-        composition.Entities.Should().Equal("probe.kpi_flat");
-        composition.Findings.Should().Contain(finding => finding.Code == BuildCodes.DynamicTypeUnresolved && finding.Target == "probe.kpi_deep" && finding.Detail == "t_c0");
+        composition.Entities.Should().Equal("probe.ds_kpi_flat");
+        composition.Findings.Should().Contain(finding => finding.Code == BuildCodes.DynamicTypeUnresolved && finding.Target == "probe.ds_kpi_deep" && finding.Detail == "t_c0");
     }
 
     [Fact]
@@ -1274,7 +1386,7 @@ public class DynamicEntityComposerTests
                     : new JsonObject { ["name"] = $"m{member}", ["storageName"] = $"m{member}", ["kind"] = "object", ["type"] = $"#/types/t_l{level + 1}", ["nullable"] = true }))]),
             };
 
-        var ids = Enumerable.Range(0, Entities).Select(index => $"probe.e{index:000}").ToArray();
+        var ids = Enumerable.Range(0, Entities).Select(index => $"probe.ds_e{index:000}").ToArray();
 
         foreach (var id in ids)
             types[id] = JsonNode.Parse(Flat(properties: """, { "name": "tree", "storageName": "tree", "kind": "object", "type": "#/types/t_l0", "nullable": true }"""));
@@ -1307,9 +1419,41 @@ public class DynamicEntityComposerTests
     [InlineData("")]
     public void A_namespace_that_is_no_id_segment_is_the_hosts_mistake(string @namespace)
     {
-        var compose = () => DynamicEntityComposer.Compose(Host, Set(Full), new DynamicEntityOptions { Namespace = @namespace });
+        var compose = () => DynamicEntityComposer.Compose(Host, Set(Full), new DynamicEntityOptions { Namespace = @namespace, Prefix = "ds_" });
 
         compose.Should().Throw<ArgumentException>();
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData(" ")]
+    [InlineData("Ds_")]
+    [InlineData("_ds")]
+    [InlineData("1ds")]
+    [InlineData("ds-")]
+    [InlineData("ds.")]
+    [InlineData("ds_ ")]
+    [InlineData("dś_")]
+    [InlineData("a2345678901234567")]
+    public void A_prefix_that_is_none_is_the_hosts_mistake(string? prefix)
+    {
+        var compose = () => DynamicEntityComposer.Compose(Host, Set(Full), new DynamicEntityOptions { Namespace = "probe", Prefix = prefix! });
+
+        DynamicEntityComposer.IsPrefix(prefix).Should().BeFalse();
+        compose.Should().Throw<ArgumentException>().WithMessage("*prefix*at most 16 characters*");
+    }
+
+    [Theory]
+    [InlineData("d")]
+    [InlineData("ds_")]
+    [InlineData("ds")]
+    [InlineData("d9__x")]
+    [InlineData("a234567890123456")]
+    public void A_prefix_is_a_lower_case_letter_and_then_letters_digits_and_underscores_up_to_sixteen(string prefix)
+    {
+        DynamicEntityComposer.IsPrefix(prefix).Should().BeTrue();
+        DynamicEntityComposer.MaxPrefixLength.Should().Be(16);
     }
 
     [Fact]

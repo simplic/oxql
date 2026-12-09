@@ -1,7 +1,7 @@
 {
   "*": {
     "types": {
-      "vehicle.kpi_daily": {
+      "vehicle.ds_kpi_daily": {
         "displayName": "Daily KPI",
         "entity": true,
         "properties": [
@@ -23,7 +23,7 @@
       }
     },
     "storage": {
-      "vehicle.kpi_daily": "kpi_daily"
+      "vehicle.ds_kpi_daily": "kpi_daily"
     }
   }
 }

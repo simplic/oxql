@@ -863,6 +863,13 @@ public static class BuildCodes
     /// </summary>
     public const string DynamicIdInvalid = "dynamic-id-invalid";
 
+    /// <summary>
+    /// A dynamic entity's id is under the host's namespace and its name does not start with the prefix
+    /// the host's dynamic entities carry, or is the prefix and nothing more; the entry is left out.
+    /// <c>Detail</c> is the prefix.
+    /// </summary>
+    public const string DynamicEntityPrefixMissing = "dynamic-entity-prefix-missing";
+
     /// <summary>A dynamic entry's id is an id, a retired id or a pool id of the host's own model, or the set names it twice; the entry is left out.</summary>
     public const string DynamicIdTaken = "dynamic-id-taken";
 

@@ -145,7 +145,7 @@ public sealed class FleetHost : IAsyncDisposable
 
         // A service with dynamic entities registers its source as a host does; the source is the fleet's, shared by the service's variants.
         if (fleet.Dynamic.TryGetValue(service.Key, out var dynamic))
-            services.AddOxQLDynamicEntities(service.Key, _ => dynamic);
+            services.AddOxQLDynamicEntities(service.Key, LabFleet.DynamicPrefix, _ => dynamic);
         services.AddSingleton(fleet);
         services.AddSingleton<IRemoteQueryClient, InMemoryRemoteClient>();
 

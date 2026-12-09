@@ -13,6 +13,13 @@ public sealed record DynamicEntityOptions
     public required string Namespace { get; init; }
 
     /// <summary>
+    /// What the name of every dynamic entity starts with, so that none can be taken for an entity the
+    /// host declares in code: <c>[a-z][a-z0-9_]*</c>, at most <see cref="DynamicEntityComposer.MaxPrefixLength"/>
+    /// characters. A dynamic entity's id is <c>&lt;namespace&gt;.&lt;prefix&gt;&lt;rest&gt;</c> with a rest that is not empty.
+    /// </summary>
+    public required string Prefix { get; init; }
+
+    /// <summary>
     /// The most dynamic entities one organisation has. The entities are taken in the order of their
     /// ids, and one that is left out for another reason takes no place; the ones past the limit are
     /// left out.
@@ -26,9 +33,10 @@ public sealed record DynamicEntityOptions
 /// <summary>A host's model and what the engine accepted of one organisation's dynamic entities.</summary>
 public sealed class DynamicEntityComposition
 {
-    internal DynamicEntityComposition(string @namespace, EntityModel model, IReadOnlyList<string> entities, string types, IReadOnlyList<BuildFinding> findings)
+    internal DynamicEntityComposition(string @namespace, string prefix, EntityModel model, IReadOnlyList<string> entities, string types, IReadOnlyList<BuildFinding> findings)
     {
         Namespace = @namespace;
+        Prefix = prefix;
         Model = model;
         Entities = entities;
         Types = types;
@@ -38,6 +46,13 @@ public sealed class DynamicEntityComposition
 
     /// <summary>The namespace the set was composed under: the first segment of every accepted entity's id.</summary>
     public string Namespace { get; }
+
+    /// <summary>
+    /// The prefix the set was composed under: what the name of every accepted entity starts with, after
+    /// <see cref="Namespace"/> and the dot. No entity of the host's own model that a host registers this
+    /// prefix for has it.
+    /// </summary>
+    public string Prefix { get; }
 
     /// <summary>
     /// The model the organisation's requests bind against: the host's entities, by reference, and
@@ -83,8 +98,9 @@ public sealed class DynamicEntityComposition
 /// a member of the format that is not named here leaves the entry out.
 /// </para>
 /// <list type="bullet">
-///   <item>An entity entry has an id <c>&lt;namespace&gt;.&lt;entity&gt;</c> (each segment <c>[a-z][a-z0-9_]*</c>)
-///   that is no id, retired id or pool id of the host's own model, says <c>"entity": true</c> and has a
+///   <item>An entity entry has an id <c>&lt;namespace&gt;.&lt;prefix&gt;&lt;rest&gt;</c> (each segment <c>[a-z][a-z0-9_]*</c>,
+///   the rest not empty: <see cref="DynamicEntityOptions.Prefix"/>) that is no id, retired id or pool id of
+///   the host's own model, says <c>"entity": true</c> and has a
 ///   collection in <see cref="DynamicEntitySet.Storage"/>. It may carry <c>displayName</c> and
 ///   <c>description</c>. What follows from its members (<c>aliases</c>, <c>key</c>, <c>display</c>,
 ///   <c>extendable</c>, <c>queryable</c>, <c>notFilterable</c>, <c>notSortable</c>, <c>items</c>) it may
@@ -112,7 +128,7 @@ public static class DynamicEntityComposer
     /// <paramref name="model"/> is read, never written. What the set contains never makes this throw:
     /// a set that cannot be read or composed is refused whole with <see cref="BuildCodes.DynamicSetUnreadable"/>.
     /// </summary>
-    /// <exception cref="ArgumentException">The namespace is no id segment, or a limit is below one.</exception>
+    /// <exception cref="ArgumentException">The namespace is no id segment, the prefix is none (<see cref="IsPrefix"/>), or a limit is below one.</exception>
     public static DynamicEntityComposition Compose(EntityModel model, DynamicEntitySet set, DynamicEntityOptions options)
     {
         ArgumentNullException.ThrowIfNull(model);
@@ -121,6 +137,11 @@ public static class DynamicEntityComposer
 
         if (!IsNamespace(options.Namespace))
             throw new ArgumentException($"The namespace '{options.Namespace}' is not the first segment of an entity id: a lower-case letter followed by lower-case letters, digits and '_'.", nameof(options));
+
+        if (!IsPrefix(options.Prefix))
+            throw new ArgumentException(
+                $"The prefix '{options.Prefix}' is not what the name of a dynamic entity starts with: a lower-case letter followed by lower-case letters, digits and '_', at most {MaxPrefixLength} characters.",
+                nameof(options));
 
         if (options.MaxEntities < 1 || options.MaxPaths < 1)
             throw new ArgumentException("The limits of dynamic entities are at least one.", nameof(options));
@@ -265,6 +286,7 @@ public static class DynamicEntityComposer
 
         return new DynamicEntityComposition(
             options.Namespace,
+            options.Prefix,
             ModelAssembler.Extend(model, accepted, pooled),
             [.. accepted.Select(entity => entity.Id)],
             Encoding.UTF8.GetString(Canonical(candidates, entries)),
@@ -274,8 +296,18 @@ public static class DynamicEntityComposer
     /// <summary>Whether a text can be the first segment of an entity id: a lower-case letter followed by lower-case letters, digits and <c>_</c>.</summary>
     public static bool IsNamespace(string? text) => text is not null && DynamicSubset.IsSegment(text);
 
+    /// <summary>The most characters the prefix of a host's dynamic entities has.</summary>
+    public const int MaxPrefixLength = 16;
+
+    /// <summary>
+    /// Whether a text can be the prefix of a host's dynamic entities (<see cref="DynamicEntityOptions.Prefix"/>):
+    /// a lower-case letter followed by lower-case letters, digits and <c>_</c>, at most
+    /// <see cref="MaxPrefixLength"/> characters. Null and the empty text are none: a host has to name one.
+    /// </summary>
+    public static bool IsPrefix(string? text) => text is { Length: > 0 and <= MaxPrefixLength } && DynamicSubset.IsSegment(text);
+
     private static DynamicEntityComposition Unchanged(EntityModel model, DynamicEntityOptions options, List<BuildFinding> findings) =>
-        new(options.Namespace, model, [], "{}", findings);
+        new(options.Namespace, options.Prefix, model, [], "{}", findings);
 
     /// <summary>The findings of the entries, then the ones that leave a whole entity out in the order of the entities' ids.</summary>
     private static List<BuildFinding> Ordered(List<BuildFinding> findings, List<BuildFinding> left)

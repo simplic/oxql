@@ -1072,6 +1072,13 @@ a path is refused (`RESOLVE_ON_COLLECTION`).
 An entity an organisation's host defined at runtime (the README, *Dynamic entities*) follows every
 rule of this document for the kinds it can have, with nothing of its own:
 
+- **Ids.** A dynamic entity's id is `<namespace>.<prefix><rest>`: the host's namespace, the prefix
+  the host registered for its dynamic entities (`[a-z][a-z0-9_]*`, at most 16 characters) and a
+  rest that is not empty. No entity the host declares in code is named so (a host that declares one
+  does not start), so an id says which of the two it is. An entry of a set whose name has no prefix
+  is left out with `dynamic-entity-prefix-missing`, and a request that names it is `UNKNOWN_ENTITY`
+  like any id the organisation does not have.
+
 - **Kinds and storage.** `string`, `long`, `decimal`, `bool`, `date`, `dateTime` and `guid` are
   stored and compared as *Storage representations per kind* says of a member without a declared
   representation: a string, an Int64 (any numeric type compares by value), a Decimal128 (text is

@@ -19,7 +19,8 @@ namespace OxQL.IntegrationTests.Suites.Dynamic;
 /// walk, a projection and a count, explain with its types, a batch beside static entities. Two
 /// organisations define the same id their own way and see their own rows; a set changes while the host
 /// runs; what the engine does not accept of a set is left out and the rest answers; contract 1 sees
-/// none of it. Every expectation is computed from <see cref="KpiCorpus"/> before the request.
+/// none of it. The name of a dynamic entity starts with the host's prefix (<c>ds_</c>), and an entry
+/// named without it is left out. Every expectation is computed from <see cref="KpiCorpus"/> before the request.
 /// </summary>
 [Trait("Category", "Integration")]
 public class DynamicEntityTests(DynamicFleet fleet) : IClassFixture<DynamicFleet>
@@ -467,7 +468,7 @@ public class DynamicEntityTests(DynamicFleet fleet) : IClassFixture<DynamicFleet
 
         revision.Should().StartWith("sha256:").And.HaveLength("sha256:".Length + 64);
 
-        var type = answer.Body["types"]!["t:conformance.kpi"]!.AsObject();
+        var type = answer.Body["types"]!["t:conformance.ds_kpi"]!.AsObject();
 
         type["entity"]!.GetValue<string>().Should().Be(Kpi);
         type["service"]!.GetValue<string>().Should().Be("conformance");
@@ -524,7 +525,7 @@ public class DynamicEntityTests(DynamicFleet fleet) : IClassFixture<DynamicFleet
             Json.Request(Kpi, """[{ "match": { "closed": { "eq": true } } }, { "project": { "id": 1 } }, { "page": { "limit": 100, "count": true } }]"""),
             Json.Request(KpiCorpus.Weekly, """[{ "match": { "trips": { "gte": 3 } } }, { "page": { "limit": 100 } }]"""),
             Json.Request(Corpus.Conformance, """[{ "project": { "id": 1 } }, { "page": { "limit": 500 } }]"""),
-            Json.Request("conformance.kpi_monthly", "[]"),
+            Json.Request("conformance.ds_kpi_monthly", "[]"),
         ]);
 
         answer.StatusCode.Should().Be(200, answer.ToString());
@@ -677,15 +678,16 @@ public class DynamicEntityTests(DynamicFleet fleet) : IClassFixture<DynamicFleet
 
         var types = KpiCorpus.Types(
             KpiCorpus.KpiEntry(),
-            Entry("conformance.no_scope", Key),
-            Entry("conformance.text_key", $$"""{ "name": "id", "storageName": "_id", "kind": "string", "nullable": false }, {{Scope}}"""),
-            Entry("conformance.double_kind", $$"""{{Key}}, {{Scope}}, { "name": "ratio", "storageName": "ratio", "kind": "double", "nullable": true }"""),
-            Entry("conformance.no_storage", $"{Key}, {Scope}"),
+            Entry("conformance.ds_no_scope", Key),
+            Entry("conformance.ds_text_key", $$"""{ "name": "id", "storageName": "_id", "kind": "string", "nullable": false }, {{Scope}}"""),
+            Entry("conformance.ds_double_kind", $$"""{{Key}}, {{Scope}}, { "name": "ratio", "storageName": "ratio", "kind": "double", "nullable": true }"""),
+            Entry("conformance.ds_no_storage", $"{Key}, {Scope}"),
             Entry("fleet.vehicle_kpi", $"{Key}, {Scope}"),
+            Entry("conformance.kpi_plain", $"{Key}, {Scope}"),
             Entry("conformance.entity", $"{Key}, {Scope}"));
 
-        var refused = new[] { "conformance.no_scope", "conformance.text_key", "conformance.double_kind", "conformance.no_storage", "fleet.vehicle_kpi" };
-        var storage = refused.Where(id => id != "conformance.no_storage").Append(Kpi).Append("conformance.entity").ToDictionary(id => id, _ => collection, StringComparer.Ordinal);
+        var refused = new[] { "conformance.ds_no_scope", "conformance.ds_text_key", "conformance.ds_double_kind", "conformance.ds_no_storage", "fleet.vehicle_kpi", "conformance.kpi_plain" };
+        var storage = refused.Where(id => id != "conformance.ds_no_storage").Append(Kpi).Append("conformance.entity").ToDictionary(id => id, _ => collection, StringComparer.Ordinal);
 
         fleet.Source.Define(organisation, types, storage);
 
@@ -696,8 +698,9 @@ public class DynamicEntityTests(DynamicFleet fleet) : IClassFixture<DynamicFleet
         foreach (var id in refused)
             (await client.SendAsync(id, "[]")).ShouldRefuse(Codes.UnknownEntity, 400, id);
 
-        // An id the host's own model has stays the host's entity: it reads its own collection, where the new organisation has no row.
-        (await client.SendAsync(Corpus.Conformance, "[]")).ShouldBeOk().Items.Should().BeEmpty("the collection named for the taken id is never read");
+        // An id the host's own model has is no dynamic id (it has no prefix) and stays the host's entity: it reads its own
+        // collection, where the new organisation has no row.
+        (await client.SendAsync(Corpus.Conformance, "[]")).ShouldBeOk().Items.Should().BeEmpty("the collection the set named for the host's id is never read");
 
         // And the host says once what it left out and why.
         var host = await client.HostAsync();
@@ -706,16 +709,17 @@ public class DynamicEntityTests(DynamicFleet fleet) : IClassFixture<DynamicFleet
             .Select(entry => entry.Message)
             .ToList();
 
-        lines.Should().Contain(line => line.Contains("1 accepted", StringComparison.Ordinal) && line.Contains("6 findings", StringComparison.Ordinal));
+        lines.Should().Contain(line => line.Contains("1 accepted", StringComparison.Ordinal) && line.Contains("7 findings", StringComparison.Ordinal));
 
         foreach (var (code, target) in new[]
         {
-            (BuildCodes.DynamicEntityScopeInvalid, "conformance.no_scope"),
-            (BuildCodes.DynamicEntityKeyInvalid, "conformance.text_key"),
-            (BuildCodes.DynamicKindUnsupported, "conformance.double_kind#ratio"),
-            (BuildCodes.DynamicEntityStorageMissing, "conformance.no_storage"),
+            (BuildCodes.DynamicEntityScopeInvalid, "conformance.ds_no_scope"),
+            (BuildCodes.DynamicEntityKeyInvalid, "conformance.ds_text_key"),
+            (BuildCodes.DynamicKindUnsupported, "conformance.ds_double_kind#ratio"),
+            (BuildCodes.DynamicEntityStorageMissing, "conformance.ds_no_storage"),
             (BuildCodes.DynamicIdInvalid, "fleet.vehicle_kpi"),
-            (BuildCodes.DynamicIdTaken, "conformance.entity"),
+            (BuildCodes.DynamicEntityPrefixMissing, "conformance.kpi_plain"),
+            (BuildCodes.DynamicEntityPrefixMissing, "conformance.entity"),
         })
             lines.Should().ContainSingle(line => line.Contains($"{code} {target}", StringComparison.Ordinal), $"{code} for {target}");
     }
@@ -725,10 +729,66 @@ public class DynamicEntityTests(DynamicFleet fleet) : IClassFixture<DynamicFleet
     {
         var (organisation, collection, client) = await fleet.OrganisationAsync(rows: 2);
 
-        fleet.Source.Define(organisation, """[ "conformance.kpi" ]""", new Dictionary<string, string> { [Kpi] = collection });
+        fleet.Source.Define(organisation, """[ "conformance.ds_kpi" ]""", new Dictionary<string, string> { [Kpi] = collection });
 
         (await client.SendAsync(Kpi, "[]")).ShouldRefuse(Codes.UnknownEntity, 400);
         (await client.SendAsync(Corpus.Conformance, "[]")).ShouldBeOk();
+    }
+
+    [Fact]
+    public async Task DY9_an_entity_named_without_the_hosts_prefix_is_left_out_and_the_same_entry_under_the_prefix_answers()
+    {
+        var (organisation, collection, client) = await fleet.OrganisationAsync(rows: 9);
+        var all = KpiCorpus.A.Take(9).OrderBy(row => row.Id.Wire(), StringComparer.Ordinal).Select(row => row.Id).ToList();
+
+        // The designed entry three times: under the prefix, without it, and with the prefix further in. A name of the
+        // prefix and sixty-four characters beside them: the longest key a host of this design names an entity by.
+        var longest = "conformance.ds_" + string.Concat(Enumerable.Repeat("trip_cost_per_km", 4));
+        var entry = KpiCorpus.KpiEntry();
+        var ids = new[] { Kpi, "conformance.kpi", "conformance.kpi_ds_daily", longest };
+
+        longest.Should().HaveLength("conformance.ds_".Length + 64);
+
+        fleet.Source.Define(
+            organisation,
+            KpiCorpus.Types([.. ids.Select(id => entry.Replace($"\"{Kpi}\"", $"\"{id}\"", StringComparison.Ordinal))]),
+            ids.ToDictionary(id => id, _ => collection, StringComparer.Ordinal));
+
+        // The prefixed entries are bound and queried as a dynamic entity was before there was a prefix.
+        foreach (var id in new[] { Kpi, longest })
+        {
+            (await client.MatchIdsAsync(id, """{ "id": { "neq": null } }""")).Should().Equal(all, id);
+            (await client.WalkAsync(id, """[{ "sort": [{ "trips": "desc" }] }, { "project": { "id": 1 } }]""", limit: 4)).Ids.Should().HaveCount(9, id);
+
+            var explained = await client.ExplainAsync($$"""{ "query": { "entityType": "{{id}}", "pipeline": [{ "match": { "closed": { "eq": true } } }] }, "include": ["types"] }""");
+
+            explained.Body!["valid"]!.GetValue<bool>().Should().BeTrue(explained.ToString());
+            explained.Body["types"]![$"t:{id}"]!["entity"]!.GetValue<string>().Should().Be(id);
+        }
+
+        // The ones without it are no entities of the organisation, in a query, in a batch and in explain.
+        foreach (var id in new[] { "conformance.kpi", "conformance.kpi_ds_daily" })
+        {
+            (await client.SendAsync(id, "[]")).ShouldRefuse(Codes.UnknownEntity, 400, id);
+            (await client.ExplainAsync($$"""{ "entityType": "{{id}}", "pipeline": [] }""")).ErrorCodes.Should().Contain(Codes.UnknownEntity, id);
+        }
+
+        var batch = await client.BatchAsync([Json.Request(Kpi, """[{ "page": { "limit": 2 } }]"""), Json.Request("conformance.kpi", "[]"), Json.Request(Corpus.Conformance, """[{ "page": { "limit": 1 } }]""")]);
+
+        batch.Results[0].ShouldBeOk().Items.Should().HaveCount(2);
+        batch.Results[1].ShouldRefuse(Codes.UnknownEntity);
+        batch.Results[2].ShouldBeOk();
+
+        var host = await client.HostAsync();
+        var lines = host.Logs.Entries
+            .Where(line => line.Category == typeof(DynamicEntityModels).FullName && line.Level == LogLevel.Warning && line.Message.Contains(organisation.ToString(), StringComparison.Ordinal))
+            .Select(line => line.Message)
+            .ToList();
+
+        lines.Should().Contain(line => line.Contains("2 accepted", StringComparison.Ordinal) && line.Contains("2 findings", StringComparison.Ordinal));
+        lines.Should().ContainSingle(line => line.Contains($"{BuildCodes.DynamicEntityPrefixMissing} conformance.kpi:", StringComparison.Ordinal));
+        lines.Should().ContainSingle(line => line.Contains($"{BuildCodes.DynamicEntityPrefixMissing} conformance.kpi_ds_daily:", StringComparison.Ordinal));
+        lines.Should().OnlyContain(line => !line.Contains(BuildCodes.DynamicEntityPrefixMissing, StringComparison.Ordinal) || line.Contains("'conformance.ds_<name>'", StringComparison.Ordinal));
     }
 
     // ── DY10: no joins in this version ──────────────────────────────────────────────────────

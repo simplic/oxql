@@ -28,7 +28,9 @@ means is in
 ```
 
 - `entityType` is an entity of the host's model or, on a host that has them, one of the caller's
-  organisation's **dynamic entities**: an entity defined at runtime, under the same namespace. It is
+  organisation's **dynamic entities**: an entity defined at runtime, under the same namespace and
+  named with the host's prefix for them (`analytics.ds_trip_cost` on a host whose prefix is `ds_`;
+  no entity of the host's model is named so). It is
   queried like any other; what it cannot do in this version is join (it declares no reference, so a
   `lookup` or `resolve` that would reach or leave it is `LOOKUP_NOT_DECLARED` or
   `RESOLVE_NOT_DECLARED`), and its members have the kinds `string long decimal bool date dateTime

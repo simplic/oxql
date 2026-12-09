@@ -63,7 +63,7 @@ builder.Services.AddOxQLScope<MyScopeProvider>();          // an IOxQLScopeProvi
 // or: builder.Services.AddOxQLScope(httpContext => ...);   // from a delegate
 
 // Optional: entities the host defines at runtime, per organisation (see "Dynamic entities").
-builder.Services.AddOxQLDynamicEntities<MyDynamicEntitySource>("my_service");
+builder.Services.AddOxQLDynamicEntities<MyDynamicEntitySource>("my_service", "ds_");   // namespace, name prefix
 
 // Optional: the developer console. EnableExplain defaults to true, like OxQL:Explain:Enabled.
 builder.Services.AddOxQLStudio(options => options.StudioAppUrl = "/admin/dev/oxql-studio");
@@ -180,14 +180,35 @@ are scoped to the caller's organisation the same way.
 
 ```csharp
 // "analytics" is the host's namespace: the first segment of every entity id it has.
-builder.Services.AddOxQLDynamicEntities<MyDynamicEntitySource>("analytics");            // resolved per request
-// or: builder.Services.AddOxQLDynamicEntities("analytics", services => new MyDynamicEntitySource(…));
+// "ds_" is the prefix: what the name of every dynamic entity starts with ("analytics.ds_trip_cost").
+builder.Services.AddOxQLDynamicEntities<MyDynamicEntitySource>("analytics", "ds_");     // resolved per request
+// or: builder.Services.AddOxQLDynamicEntities("analytics", "ds_", services => new MyDynamicEntitySource(…));
 ```
 
-A host's dynamic entities are under the namespace of its own entities. A host that has entities of
-its own and none under the namespace it registers here does not start (where its model is built
-only after the start, its contract 2 requests are answered 500 `INTERNAL_ERROR` instead and the
-log says why); a host without entities of its own names the namespace itself.
+**Namespace and prefix.** A dynamic entity's id is `<namespace>.<prefix><rest>` with a rest that is
+not empty, so it is never the id of an entity the host declares in code. Both are named where the
+source is registered, and both are required:
+
+- The **namespace** is the one the host's own entities are under. A host that has entities of its
+  own and none under the namespace it registers here does not start; a host without entities of
+  its own names the namespace itself.
+- The **prefix** is `[a-z][a-z0-9_]*`, at most 16 characters (`DynamicEntityComposer.IsPrefix`,
+  `MaxPrefixLength`). A registration without one (`null`, empty) or with one outside that grammar
+  throws an `ArgumentException` that says so, and the host does not start. Nothing else bounds an
+  id: a name of the prefix and 64 further characters is an entity like any other.
+- **No entity the host declares in code is named with the prefix.** A host that declares an entity
+  under the namespace of its dynamic entities whose name starts with the prefix (`analytics.ds_x`,
+  also as a retired id) does not start, and the message names the entities. A host with entities
+  under several namespaces is checked in the namespace of its dynamic entities only: the same
+  name under another namespace is no dynamic entity's.
+- A host that registers an `IDynamicEntitySource` by hand, without `AddOxQLDynamicEntities`, has
+  neither and does not start.
+
+Where a host's model is built only after the start, the checks against the model run before the
+first set is composed: its contract 2 requests are answered 500 `INTERNAL_ERROR` instead and the
+log says why. `DynamicEntityModels.Namespace` and `Prefix` (the singleton the registration adds)
+and `DynamicEntityComposition.Namespace` and `Prefix` say what the host registered, for a host that
+announces them (the wire name of the prefix is `prefix`).
 
 The host implements `IDynamicEntitySource` (`OxQL.Model.Dynamic`):
 
@@ -218,7 +239,7 @@ the subset is closed: a member of the format that is not named here leaves the e
 
 ```jsonc
 {
-  "analytics.kpi_daily": {                                  // <namespace>.<entity>, each segment [a-z][a-z0-9_]*
+  "analytics.ds_kpi_daily": {                               // <namespace>.<prefix><rest>, each segment [a-z][a-z0-9_]*
     "displayName": "Daily KPI", "description": "…",         // optional
     "entity": true,
     "properties": [
@@ -233,9 +254,12 @@ the subset is closed: a member of the format that is not named here leaves the e
 }
 ```
 
-- **Ids.** An entity id is under the host's namespace and is no id, retired id or pool id of the
-  host's own model. A structural type is `t_<name>` and is not in the host's pool; an entity holds
-  structural types of its own set only, and no type holds itself.
+- **Ids.** An entity id is under the host's namespace, its name (the segment after the namespace)
+  starts with the host's prefix and goes on after it, and it is no id, retired id or pool id of the
+  host's own model. An entry named without the prefix is left out (`dynamic-entity-prefix-missing`)
+  whatever else it says, and the entries beside it stay. A structural type is `t_<name>`, carries
+  no prefix and is not in the host's pool; an entity holds structural types of its own set only,
+  and no type holds itself.
 - **Members.** `name` (`[a-z][a-zA-Z0-9_]*`, once per entry), `storageName` (once per entry, without
   `.`, `$`, `*` and `#`, and not starting with `__`: the engine keeps fields of its own under such
   names on a row while a pipeline runs, and removes them), `kind` and `nullable` are required;
@@ -282,16 +306,18 @@ accepted whole is a debug line.
 
 A host that checks a definition when it is saved refuses there what a request would leave out.
 `DynamicEntityModels.Compose(set)`, on the singleton the registration adds, composes a set exactly
-as a request of this host would: with the host's own model, under its namespace and with its
-configured limits. It reads nothing from the source and keeps nothing, and the composition it
-returns carries the findings. (`DynamicEntityComposer.Compose` is the same for a model, a
-namespace and limits handed in.) The codes (`BuildCodes`):
+as a request of this host would: with the host's own model, under its namespace and prefix and
+with its configured limits. It reads nothing from the source and keeps nothing, and the
+composition it returns carries the findings. (`DynamicEntityComposer.Compose` is the same for a
+model, a namespace, a prefix and limits handed in: `DynamicEntityOptions`, where `Namespace` and
+`Prefix` are required.) The codes (`BuildCodes`):
 
 | code | what it says |
 |---|---|
 | `dynamic-set-unreadable` | the set is not an object of entries, or reading it failed (the message names the kind of failure, not its text); none of it is described |
 | `dynamic-id-invalid` | an id is neither an entity id under the host's namespace nor `t_<name>`, the entry's `entity` marker does not fit its id, or the id cannot be read as text (the finding then names the namespace) |
-| `dynamic-id-taken` | an id is one of the host's own model (an entity, a retired id, a pool type), or the set names it twice |
+| `dynamic-entity-prefix-missing` | an entity id is under the host's namespace and its name does not start with the host's prefix, or is the prefix and nothing more (detail: the prefix). It is the entry's only finding: an id without the prefix is judged no further |
+| `dynamic-id-taken` | an id is one of the host's own model (an entity, a retired id, a pool type), or the set names it twice. With the prefix no entity id of a host that started is one of its own; the rule stays for a pool type, for a set that names an id twice, and for a model handed to the composer directly |
 | `dynamic-limit-exceeded` | more accepted entities than `MaxEntities` (detail `entities`), or an entity with more paths than `MaxPaths` or a path deeper than 32 segments (detail `paths`) |
 | `dynamic-entity-storage-missing` | no collection for the entity, or a name MongoDB does not take |
 | `dynamic-entity-key-invalid` | the key is not `id`, a guid that is never null, stored under `_id` |
@@ -487,7 +513,7 @@ workbench) is the Angular OxQL Studio; `StudioAppUrl` links to it.
 at `/vehicle-api/v2/oxql`). It has no `/schema` endpoint, so the console offers no entity
 completion there. With `Sample:DynamicEntities:File` set to a JSON file (`dynamic-entities.sample.json`
 beside the project is one) it also has dynamic entities, read from that file again whenever it
-changes: `vehicle.kpi_daily` then answers like `vehicle.vehicle`.
+changes: `vehicle.ds_kpi_daily` then answers like `vehicle.vehicle` (the Sample's prefix is `ds_`).
 
 ```bash
 dotnet test src/oxql.slnx
@@ -914,7 +940,11 @@ What a caller without the contract header reads differently:
   `DynamicEntityModels`, two optional constructor parameters of `OxQLQueryService`
   (`OxQL.AspNetCore`); `RequestContext.Dynamic`, `ExplainRevision.Entities`,
   `OxQLMetrics.DynamicEntity` and the options `Dynamic:MaxEntities`, `MaxPaths`,
-  `CachedOrganisations` and `ReadTimeoutMs` (`OxQL.Core`). A host that registers no source answers
+  `CachedOrganisations` and `ReadTimeoutMs` (`OxQL.Core`). A dynamic entity's name starts with a
+  prefix the host registers beside the namespace (`AddOxQLDynamicEntities(namespace, prefix, …)`,
+  `DynamicEntityOptions.Prefix`, `DynamicEntityComposition.Prefix`, `DynamicEntityModels.Prefix`,
+  `DynamicEntityComposer.IsPrefix` and `MaxPrefixLength`, the finding
+  `dynamic-entity-prefix-missing`). A host that registers no source answers
   every request as before: explain's `revision` has no `entities` member and no type reference an
   `entitiesRevision`.
 - **Model build.** The finding `reference-target-unprefixed`: a target id without a service prefix

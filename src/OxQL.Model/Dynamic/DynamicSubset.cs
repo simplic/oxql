@@ -127,7 +127,19 @@ internal sealed class DynamicSubset(EntityModel model, DynamicEntityOptions opti
             Find(
                 BuildCodes.DynamicIdInvalid,
                 id,
-                $"The id is neither an entity id of this host ('{options.Namespace}.<entity>', each segment a lower-case letter followed by lower-case letters, digits and '_') nor a structural id ('t_' and a name), so the entry is left out.");
+                $"The id is neither an entity id of this host ('{options.Namespace}.{options.Prefix}<name>', each segment a lower-case letter followed by lower-case letters, digits and '_') nor a structural id ('t_' and a name), so the entry is left out.");
+
+            return null;
+        }
+
+        // Before every other rule: an id without the prefix is no dynamic entity's, whatever else the entry says.
+        if (result.IsEntity && !IsPrefixed(id, options.Namespace, options.Prefix))
+        {
+            Find(
+                BuildCodes.DynamicEntityPrefixMissing,
+                id,
+                $"The name of a dynamic entity of this host starts with '{options.Prefix}' and goes on after it ('{options.Namespace}.{options.Prefix}<name>'), and this one does not, so the entry is left out.",
+                options.Prefix);
 
             return null;
         }
@@ -665,6 +677,21 @@ internal sealed class DynamicSubset(EntityModel model, DynamicEntityOptions opti
     }
 
     /// <summary>One segment of an entity id: <c>[a-z][a-z0-9_]*</c>.</summary>
+    /// <summary>
+    /// Whether an entity id under <paramref name="namespace"/> carries <paramref name="prefix"/>: the segment
+    /// after the namespace starts with it and is longer than it.
+    /// </summary>
+    internal static bool IsPrefixed(string id, string @namespace, string prefix)
+    {
+        var name = id.AsSpan(@namespace.Length + 1);
+        var end = name.IndexOf('.');
+
+        if (end >= 0)
+            name = name[..end];
+
+        return name.Length > prefix.Length && name.StartsWith(prefix, StringComparison.Ordinal);
+    }
+
     internal static bool IsSegment(ReadOnlySpan<char> segment)
     {
         if (segment.IsEmpty || segment[0] is not (>= 'a' and <= 'z'))

@@ -25,9 +25,11 @@ namespace OxQL.AspNetCore.Dynamic;
 /// by one that waited.
 /// </para>
 /// <para>
-/// A host's dynamic entities are under the namespace of its own entities. A host that has entities
-/// of its own and none under <see cref="Namespace"/> is refused: when it starts, or, where its model
-/// is not built by then, before the first set is composed.
+/// A host's dynamic entities are under the namespace of its own entities, and their names start with
+/// <see cref="Prefix"/>, which no name of the host's own entities under that namespace does. A host
+/// that has entities of its own and none under <see cref="Namespace"/>, or one there whose name starts
+/// with the prefix, is refused: when it starts, or, where its model is not built by then, before the
+/// first set is composed.
 /// </para>
 /// </remarks>
 public sealed class DynamicEntityModels
@@ -47,22 +49,29 @@ public sealed class DynamicEntityModels
     /// <summary>The host's own model the namespace was last checked against.</summary>
     private volatile Model.EntityModel? own;
 
-    /// <summary>The models over the host's own model, for dynamic entities under <paramref name="namespace"/>.</summary>
-    /// <exception cref="ArgumentException"><paramref name="namespace"/> is not the first segment of an entity id.</exception>
-    public DynamicEntityModels(IEntityModelProvider models, OxQLOptions options, string @namespace, ILogger<DynamicEntityModels>? logger = null)
+    /// <summary>
+    /// The models over the host's own model, for dynamic entities under <paramref name="namespace"/>
+    /// whose names start with <paramref name="prefix"/>.
+    /// </summary>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="namespace"/> is not the first segment of an entity id, or <paramref name="prefix"/>
+    /// is missing or no prefix (<see cref="DynamicEntityComposer.IsPrefix"/>).
+    /// </exception>
+    public DynamicEntityModels(IEntityModelProvider models, OxQLOptions options, string @namespace, string prefix, ILogger<DynamicEntityModels>? logger = null)
     {
         ArgumentNullException.ThrowIfNull(options);
 
         this.models = models ?? throw new ArgumentNullException(nameof(models));
         this.logger = logger ?? NullLogger<DynamicEntityModels>.Instance;
-        Namespace = DynamicEntityComposer.IsNamespace(@namespace)
-            ? @namespace
-            : throw new ArgumentException(
-                $"'{@namespace}' cannot be the namespace of dynamic entities: the first segment of an entity id is a lower-case letter followed by lower-case letters, digits and '_'.",
-                nameof(@namespace));
+
+        Check(@namespace, prefix);
+
+        Namespace = @namespace;
+        Prefix = prefix;
         composing = new DynamicEntityOptions
         {
             Namespace = Namespace,
+            Prefix = Prefix,
             MaxEntities = Math.Max(1, options.Dynamic.MaxEntities),
             MaxPaths = Math.Max(1, options.Dynamic.MaxPaths),
         };
@@ -74,12 +83,40 @@ public sealed class DynamicEntityModels
     public string Namespace { get; }
 
     /// <summary>
+    /// What the name of every dynamic entity of this host starts with: an id is
+    /// <c>&lt;namespace&gt;.&lt;prefix&gt;&lt;rest&gt;</c>, and no entity the host declares in code is named so.
+    /// </summary>
+    public string Prefix { get; }
+
+    /// <summary>Refuses a namespace or a prefix a host cannot register its dynamic entities under, in the words a host reads when it does not start.</summary>
+    /// <exception cref="ArgumentException">The namespace is no first segment of an entity id, or the prefix is missing or none.</exception>
+    internal static void Check(string? @namespace, string? prefix)
+    {
+        if (!DynamicEntityComposer.IsNamespace(@namespace))
+            throw new ArgumentException(
+                $"'{@namespace}' cannot be the namespace of dynamic entities: the first segment of an entity id is a lower-case letter followed by lower-case letters, digits and '_'.",
+                nameof(@namespace));
+
+        if (string.IsNullOrEmpty(prefix))
+            throw new ArgumentException(
+                "OxQL dynamic entities need a name prefix, and none is given (AddOxQLDynamicEntities): a lower-case letter followed by lower-case letters, digits and '_', "
+                + $"at most {DynamicEntityComposer.MaxPrefixLength} characters. With the prefix 'ds_' a dynamic entity is '{@namespace}.ds_<name>', and no entity the host declares in code is named so.",
+                nameof(prefix));
+
+        if (!DynamicEntityComposer.IsPrefix(prefix))
+            throw new ArgumentException(
+                $"'{LogText.Of(prefix, 40)}' cannot be the name prefix of OxQL dynamic entities (AddOxQLDynamicEntities): a prefix is a lower-case letter followed by lower-case letters, "
+                + $"digits and '_', at most {DynamicEntityComposer.MaxPrefixLength} characters, like 'ds_'.",
+                nameof(prefix));
+    }
+
+    /// <summary>
     /// What a request of this host would accept of <paramref name="set"/>: composed with the host's
-    /// own model under its namespace and its configured limits, as <see cref="ForAsync"/> composes the
+    /// own model under its namespace, its prefix and its configured limits, as <see cref="ForAsync"/> composes the
     /// set its source reads. Nothing is read from a source and nothing is kept, so a host calls this
     /// when a definition is saved and refuses there what a request would leave out.
     /// </summary>
-    /// <exception cref="InvalidOperationException">The host's own entities are under another namespace.</exception>
+    /// <exception cref="InvalidOperationException">The host's own entities are under another namespace, or one of them is named with the prefix.</exception>
     public DynamicEntityComposition Compose(DynamicEntitySet set)
     {
         ArgumentNullException.ThrowIfNull(set);
@@ -88,19 +125,38 @@ public sealed class DynamicEntityModels
     }
 
     /// <summary>
-    /// Refuses a host whose own entities are all under another namespace than its dynamic ones:
-    /// explain names one service a host, and the entities of both are that service's.
+    /// Refuses a host whose own entities are all under another namespace than its dynamic ones
+    /// (explain names one service a host, and the entities of both are that service's), and one that
+    /// declares an entity under <see cref="Namespace"/> whose name starts with <see cref="Prefix"/>:
+    /// the prefix is what keeps a dynamic id from ever being one of the host's own.
     /// </summary>
-    /// <exception cref="InvalidOperationException">The host has entities of its own and none under <see cref="Namespace"/>.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// The host has entities of its own and none under <see cref="Namespace"/>, or an entity or a retired
+    /// id of its own under <see cref="Namespace"/> is named with <see cref="Prefix"/>.
+    /// </exception>
     public void Verify() => Own();
 
-    /// <summary>The host's own model, checked once against the namespace of its dynamic entities.</summary>
+    /// <summary>The host's own model, checked once against the namespace and the prefix of its dynamic entities.</summary>
     private Model.EntityModel Own()
     {
         var model = models.Model;
 
         if (ReferenceEquals(model, own))
             return model;
+
+        // The names of the host's own entities in the dynamic namespace, current and retired: none is where a dynamic one is named.
+        var reserved = $"{Namespace}.{Prefix}";
+        var named = model.Entities.Keys.Concat(model.RetiredIds.Keys)
+            .Where(id => id.StartsWith(reserved, StringComparison.Ordinal))
+            .Distinct(StringComparer.Ordinal)
+            .Order(StringComparer.Ordinal)
+            .ToList();
+
+        if (named.Count > 0)
+            throw new InvalidOperationException(
+                $"OxQL dynamic entities are registered under the namespace '{Namespace}' with the name prefix '{Prefix}', but this host declares "
+                + $"{string.Join(", ", named.Take(5).Select(id => $"'{id}'"))}{(named.Count > 5 ? $" and {named.Count - 5} more" : "")} in code. "
+                + $"A name that starts with '{Prefix}' is a dynamic entity's: rename the host's own, or register another prefix (AddOxQLDynamicEntities).");
 
         if (model.Entities.Count > 0 && !model.Entities.Values.Any(entity => entity.Namespace == Namespace))
             throw new InvalidOperationException(
@@ -118,7 +174,7 @@ public sealed class DynamicEntityModels
     /// when the organisation has no dynamic entity. What the source throws reaches the caller, and so
     /// does a <see cref="TimeoutException"/> when it does not answer in time; nothing is kept of either.
     /// </summary>
-    /// <exception cref="InvalidOperationException">The host's own entities are under another namespace.</exception>
+    /// <exception cref="InvalidOperationException">The host's own entities are under another namespace, or one of them is named with the prefix.</exception>
     public async ValueTask<DynamicEntityComposition?> ForAsync(IDynamicEntitySource source, Guid organisation, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(source);

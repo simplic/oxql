@@ -20,14 +20,14 @@ namespace OxQL.Tests.AspNetCore;
 /// <summary>A host's dynamic entities as a test writes them: per organisation a cache key and a set, both changeable.</summary>
 internal sealed class ProbeDynamicSource : IDynamicEntitySource
 {
-    public const string Kpi = "probe.kpi_daily";
+    public const string Kpi = "probe.ds_kpi_daily";
 
     public const string Collection = "analytics_ds_kpi_daily";
 
     /// <summary>One entity: a key, the scope, a name, a count and a day.</summary>
     public const string KpiTypes = """
         {
-          "probe.kpi_daily": {
+          "probe.ds_kpi_daily": {
             "displayName": "Daily KPI",
             "entity": true,
             "properties": [
@@ -124,14 +124,14 @@ internal sealed class ProbeDynamicSource : IDynamicEntitySource
 
     /// <summary>The Sample host with this source registered as its dynamic entities under the namespace <c>probe</c>.</summary>
     public SampleHost Host(Action<OxQL.Core.Models.OxQLOptions>? options = null) =>
-        new(options, services => services.AddOxQLDynamicEntities("probe", _ => this));
+        new(options, services => services.AddOxQLDynamicEntities("probe", "ds_", _ => this));
 
     /// <summary>The revision the engine publishes for the set as it stands.</summary>
     public static string RevisionOf(string types = KpiTypes) =>
         DynamicEntityComposer.Compose(
             BindHost.Probe,
             new DynamicEntitySet(JsonSerializer.Deserialize<JsonElement>(types), new Dictionary<string, EntityStorage> { [Kpi] = new(Collection) }),
-            new DynamicEntityOptions { Namespace = "probe" }).Revision;
+            new DynamicEntityOptions { Namespace = "probe", Prefix = "ds_" }).Revision;
 }
 
 /// <summary>
@@ -141,7 +141,7 @@ internal sealed class ProbeDynamicSource : IDynamicEntitySource
 public class DynamicEntityHostTests
 {
     private const string Query = "/OxQL/query";
-    private const string Kpis = """{ "entityType": "probe.kpi_daily", "pipeline": [{ "match": { "trips": { "gte": 2 } } }, { "sort": [{ "day": "desc" }] }, { "page": { "limit": 5 } }] }""";
+    private const string Kpis = """{ "entityType": "probe.ds_kpi_daily", "pipeline": [{ "match": { "trips": { "gte": 2 } } }, { "sort": [{ "day": "desc" }] }, { "page": { "limit": 5 } }] }""";
     private const string Customers = """{ "entityType": "probe.customer", "pipeline": [{ "page": { "limit": 1 } }] }""";
 
     private static readonly Guid Other = Guid.Parse("5b0c7d0e-6f0f-4f43-9e0e-0d4c6f3f2a11");
@@ -222,7 +222,7 @@ public class DynamicEntityHostTests
     private static SampleHost HostWith(ProbeDynamicSource source, IEntityAccessPolicy policy) =>
         new(null, services =>
         {
-            services.AddOxQLDynamicEntities("probe", _ => source);
+            services.AddOxQLDynamicEntities("probe", "ds_", _ => source);
             services.AddScoped(_ => policy);
         });
 
@@ -305,7 +305,7 @@ public class DynamicEntityHostTests
         var source = new ProbeDynamicSource().Define(BindHost.Organisation, "v1");
         using var host = source.Host();
 
-        var response = await host.Client(contract).PostAsync(Query, SampleHost.Json("""{ "entityType": "probe.kpi_daily", "pipeline": [{ "page": { "limit": 5 } }] }"""));
+        var response = await host.Client(contract).PostAsync(Query, SampleHost.Json("""{ "entityType": "probe.ds_kpi_daily", "pipeline": [{ "page": { "limit": 5 } }] }"""));
 
         response.StatusCode.Should().Be(HttpStatusCode.BadRequest, await response.Content.ReadAsStringAsync());
         host.Runner.Calls.Should().BeEmpty();
@@ -318,7 +318,7 @@ public class DynamicEntityHostTests
         var source = new ProbeDynamicSource().Define(BindHost.Organisation, "v1");
         using var host = source.Host();
         var client = host.Client();
-        var byNote = """{ "entityType": "probe.kpi_daily", "pipeline": [{ "match": { "note": "late" } }, { "page": { "limit": 5 } }] }""";
+        var byNote = """{ "entityType": "probe.ds_kpi_daily", "pipeline": [{ "match": { "note": "late" } }, { "page": { "limit": 5 } }] }""";
 
         (await client.PostAsync(Query, SampleHost.Json(Kpis))).StatusCode.Should().Be(HttpStatusCode.OK);
         (await client.PostAsync(Query, SampleHost.Json(Kpis))).StatusCode.Should().Be(HttpStatusCode.OK);
@@ -352,7 +352,7 @@ public class DynamicEntityHostTests
 
         host.Runner.PageRows = [KpiRow()];
 
-        var response = await host.Client().PostAsync("/OxQL/batch", SampleHost.Json($$"""{ "queries": [{{Kpis}}, {{Customers}}, { "entityType": "probe.kpi_weekly", "pipeline": [] }] }"""));
+        var response = await host.Client().PostAsync("/OxQL/batch", SampleHost.Json($$"""{ "queries": [{{Kpis}}, {{Customers}}, { "entityType": "probe.ds_kpi_weekly", "pipeline": [] }] }"""));
         var body = await Read(response);
 
         response.StatusCode.Should().Be(HttpStatusCode.OK, body.ToJsonString());
@@ -389,13 +389,13 @@ public class DynamicEntityHostTests
         }
     }
 
-    private const string ByNote = """{ "entityType": "probe.kpi_daily", "pipeline": [{ "match": { "note": { "eq": "late" } } }, { "page": { "limit": 1 } }] }""";
+    private const string ByNote = """{ "entityType": "probe.ds_kpi_daily", "pipeline": [{ "match": { "note": { "eq": "late" } } }, { "page": { "limit": 1 } }] }""";
 
     [Fact]
     public async Task The_queries_of_a_batch_bind_against_the_set_as_the_batch_found_it_whatever_the_source_says_in_between()
     {
         var source = new ChangingSource();
-        using var host = new SampleHost(null, services => services.AddOxQLDynamicEntities("probe", _ => source));
+        using var host = new SampleHost(null, services => services.AddOxQLDynamicEntities("probe", "ds_", _ => source));
 
         var body = await Read(await host.Client().PostAsync("/OxQL/batch", SampleHost.Json($$"""{ "queries": [{{ByNote}}, {{ByNote}}, {{ByNote}}] }""")));
 
@@ -435,7 +435,7 @@ public class DynamicEntityHostTests
             options,
             models,
             dynamicSource: source,
-            dynamicModels: new DynamicEntityModels(models, options, "probe"));
+            dynamicModels: new DynamicEntityModels(models, options, "probe", "ds_"));
         var batch = new OxQL.Core.Models.BatchRequest { Queries = [BindHost.Parse(ByNote), BindHost.Parse(ByNote), BindHost.Parse(ByNote)] };
 
         var results = (await service.BatchAsync(batch, internalCall)).Should().BeOfType<OxQL.AspNetCore.Batch.BatchOutcome.Success>().Subject.Response.Results;
@@ -466,12 +466,12 @@ public class DynamicEntityHostTests
         var revision = ProbeDynamicSource.RevisionOf();
 
         var byReference = await Read(await host.Client().PostAsync("/OxQL/explain", SampleHost.Json(
-            """{ "entityType": "probe.kpi_daily", "pipeline": [{ "match": { "trips": { "gte": 2 } } }] }""")));
+            """{ "entityType": "probe.ds_kpi_daily", "pipeline": [{ "match": { "trips": { "gte": 2 } } }] }""")));
 
         byReference["valid"]!.GetValue<bool>().Should().BeTrue(byReference.ToJsonString());
         byReference["revision"]!["entities"]!.AsObject().Select(pair => (pair.Key, pair.Value!.GetValue<string>())).Should().Equal(("probe", revision));
 
-        var named = byReference["types"]!["t:probe.kpi_daily"]!.AsObject();
+        var named = byReference["types"]!["t:probe.ds_kpi_daily"]!.AsObject();
 
         named["entity"]!.GetValue<string>().Should().Be(ProbeDynamicSource.Kpi);
         named["service"]!.GetValue<string>().Should().Be("probe");
@@ -479,11 +479,11 @@ public class DynamicEntityHostTests
         named.ContainsKey("schemaRevision").Should().BeFalse("a dynamic entity is in no schema document");
 
         var written = await Read(await host.Client().PostAsync("/OxQL/explain", SampleHost.Json(
-            """{ "query": { "entityType": "probe.kpi_daily", "pipeline": [{ "match": { "trips": { "gte": 2 } } }] }, "include": ["types"] }""")));
+            """{ "query": { "entityType": "probe.ds_kpi_daily", "pipeline": [{ "match": { "trips": { "gte": 2 } } }] }, "include": ["types"] }""")));
 
         written["valid"]!.GetValue<bool>().Should().BeTrue(written.ToJsonString());
-        written["types"]!["t:probe.kpi_daily"]!["entitiesRevision"]!.GetValue<string>().Should().Be(revision);
-        written["types"]!["t:probe.kpi_daily"]!.ToJsonString().Should().Contain("trips").And.Contain("revenue");
+        written["types"]!["t:probe.ds_kpi_daily"]!["entitiesRevision"]!.GetValue<string>().Should().Be(revision);
+        written["types"]!["t:probe.ds_kpi_daily"]!.ToJsonString().Should().Contain("trips").And.Contain("revenue");
         host.Runner.Calls.Should().BeEmpty("an explain runs nothing");
     }
 
@@ -528,7 +528,7 @@ public class DynamicEntityHostTests
     }
 
     private static string KpiTypesUnder(string @namespace) =>
-        ProbeDynamicSource.KpiTypes.Replace("\"probe.kpi_daily\"", $"\"{@namespace}.kpi_daily\"", StringComparison.Ordinal);
+        ProbeDynamicSource.KpiTypes.Replace("\"probe.ds_kpi_daily\"", $"\"{@namespace}.ds_kpi_daily\"", StringComparison.Ordinal);
 
     /// <summary>A host's own model with entities under two namespaces, which the model builder takes.</summary>
     private static OxQL.Model.EntityModel TwoNamespaces()
@@ -549,7 +549,7 @@ public class DynamicEntityHostTests
     public async Task Explain_names_the_organisations_entities_under_the_namespace_they_are_registered_for()
     {
         var source = new ProbeDynamicSource().Define(BindHost.Organisation, "v1", KpiTypesUnder("zeta"));
-        using var host = new SampleHost(null, services => services.AddOxQLDynamicEntities("zeta", _ => source)) { Model = TwoNamespaces() };
+        using var host = new SampleHost(null, services => services.AddOxQLDynamicEntities("zeta", "ds_", _ => source)) { Model = TwoNamespaces() };
         var client = host.Client();
 
         // The pipeline enters an entity of the other namespace: the schema is named for that one, the dynamic entities for theirs.
@@ -570,13 +570,13 @@ public class DynamicEntityHostTests
     public async Task A_host_without_entities_of_its_own_is_named_for_its_dynamic_ones()
     {
         var source = new ProbeDynamicSource().Define(BindHost.Organisation, "v1", KpiTypesUnder("zeta"));
-        using var host = new SampleHost(null, services => services.AddOxQLDynamicEntities("zeta", _ => source))
+        using var host = new SampleHost(null, services => services.AddOxQLDynamicEntities("zeta", "ds_", _ => source))
         {
             Model = DocumentModelBuilder.Build("""{ "schemaVersion": "1.1", "types": {} }"""),
         };
         var client = host.Client();
 
-        var entered = await Read(await client.PostAsync("/OxQL/explain", SampleHost.Json("""{ "entityType": "zeta.kpi_daily", "pipeline": [] }""")));
+        var entered = await Read(await client.PostAsync("/OxQL/explain", SampleHost.Json("""{ "entityType": "zeta.ds_kpi_daily", "pipeline": [] }""")));
         var unknown = await Read(await client.PostAsync("/OxQL/explain", SampleHost.Json("""{ "entityType": "zeta.nothing", "pipeline": [] }""")));
 
         entered["valid"]!.GetValue<bool>().Should().BeTrue(entered.ToJsonString());
@@ -591,7 +591,7 @@ public class DynamicEntityHostTests
     [Fact]
     public void A_host_whose_own_entities_are_under_another_namespace_than_its_dynamic_ones_refuses_to_start()
     {
-        using var host = new SampleHost(null, services => services.AddOxQLDynamicEntities("zeta", _ => new ProbeDynamicSource()));
+        using var host = new SampleHost(null, services => services.AddOxQLDynamicEntities("zeta", "ds_", _ => new ProbeDynamicSource()));
 
         var act = () => host.CreateClient();
 
@@ -615,7 +615,7 @@ public class DynamicEntityHostTests
         var broken = types[ProbeDynamicSource.Kpi]!.DeepClone().AsObject();
 
         broken["properties"]!.AsArray().Add(new JsonObject { ["name"] = "ratio", ["storageName"] = "ratio", ["kind"] = "double", ["nullable"] = true });
-        types["probe.kpi_broken"] = broken;
+        types["probe.ds_kpi_broken"] = broken;
 
         var source = new ProbeDynamicSource().Define(BindHost.Organisation, "v1", types.ToJsonString());
         using var host = source.Host();
@@ -623,13 +623,13 @@ public class DynamicEntityHostTests
 
         (await client.PostAsync(Query, SampleHost.Json(Kpis))).StatusCode.Should().Be(HttpStatusCode.OK);
         (await client.PostAsync(Query, SampleHost.Json(Kpis))).StatusCode.Should().Be(HttpStatusCode.OK);
-        (await client.PostAsync(Query, SampleHost.Json("""{ "entityType": "probe.kpi_broken", "pipeline": [] }"""))).StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await client.PostAsync(Query, SampleHost.Json("""{ "entityType": "probe.ds_kpi_broken", "pipeline": [] }"""))).StatusCode.Should().Be(HttpStatusCode.BadRequest);
 
         var lines = host.Logs.Entries.Where(entry => entry.Category == typeof(DynamicEntityModels).FullName && entry.Level == LogLevel.Warning).Select(entry => entry.Message).ToList();
 
         lines.Should().HaveCount(2, "one line for the composition and one for its finding, however many requests it served");
         lines[0].Should().Contain(BindHost.Organisation.ToString()).And.Contain("1 accepted").And.Contain("1 findings");
-        lines[1].Should().Contain("dynamic-kind-unsupported probe.kpi_broken#ratio");
+        lines[1].Should().Contain("dynamic-kind-unsupported probe.ds_kpi_broken#ratio");
     }
 
     [Fact]
@@ -704,7 +704,7 @@ public class DynamicEntityHostTests
     public async Task An_organisation_with_an_entry_the_json_reader_refuses_keeps_the_hosts_entities_and_its_other_ones()
     {
         // Half of a surrogate pair in a description: the entry is left out, and the organisation's requests are answered.
-        var types = "{ \"probe.kpi_broken\": { \"description\": \"\\ud800\", \"entity\": true, \"properties\": [] }," + ProbeDynamicSource.KpiTypes.TrimStart()[1..];
+        var types = "{ \"probe.ds_kpi_broken\": { \"description\": \"\\ud800\", \"entity\": true, \"properties\": [] }," + ProbeDynamicSource.KpiTypes.TrimStart()[1..];
         var source = new ProbeDynamicSource().Define(BindHost.Organisation, "v1");
 
         source.Replace(BindHost.Organisation, types);
@@ -714,9 +714,9 @@ public class DynamicEntityHostTests
 
         (await client.PostAsync(Query, SampleHost.Json(Customers))).StatusCode.Should().Be(HttpStatusCode.OK);
         (await client.PostAsync(Query, SampleHost.Json(Kpis))).StatusCode.Should().Be(HttpStatusCode.OK);
-        (await client.PostAsync(Query, SampleHost.Json("""{ "entityType": "probe.kpi_broken", "pipeline": [] }"""))).StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await client.PostAsync(Query, SampleHost.Json("""{ "entityType": "probe.ds_kpi_broken", "pipeline": [] }"""))).StatusCode.Should().Be(HttpStatusCode.BadRequest);
         source.Reads.Should().Be(1);
-        host.Logs.Entries.Should().Contain(entry => entry.Category == typeof(DynamicEntityModels).FullName && entry.Message.Contains("dynamic-member-invalid probe.kpi_broken"));
+        host.Logs.Entries.Should().Contain(entry => entry.Category == typeof(DynamicEntityModels).FullName && entry.Message.Contains("dynamic-member-invalid probe.ds_kpi_broken"));
     }
 
     [Fact]
@@ -730,7 +730,7 @@ public class DynamicEntityHostTests
         using var host = source.Host();
 
         var response = await host.Client().PostAsync(Query, SampleHost.Json(
-            """{ "entityType": "probe.kpi_daily", "pipeline": [{ "unwind": { "path": "tags", "as": "tag" } }, { "project": { "position": 1, "tag": 1 } }, { "page": { "limit": 5 } }] }"""));
+            """{ "entityType": "probe.ds_kpi_daily", "pipeline": [{ "unwind": { "path": "tags", "as": "tag" } }, { "project": { "position": 1, "tag": 1 } }, { "page": { "limit": 5 } }] }"""));
 
         response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
         (await Read(response))["errors"]![0]!["code"]!.GetValue<string>().Should().Be(Codes.UnknownEntity);
@@ -744,8 +744,8 @@ public class DynamicEntityHostTests
     [InlineData("")]
     public void A_namespace_that_cannot_start_an_entity_id_is_refused_where_the_host_registers(string @namespace)
     {
-        var byType = () => new ServiceCollection().AddOxQLDynamicEntities<ProbeDynamicSource>(@namespace);
-        var byFactory = () => new ServiceCollection().AddOxQLDynamicEntities(@namespace, _ => new ProbeDynamicSource());
+        var byType = () => new ServiceCollection().AddOxQLDynamicEntities<ProbeDynamicSource>(@namespace, "ds_");
+        var byFactory = () => new ServiceCollection().AddOxQLDynamicEntities(@namespace, "ds_", _ => new ProbeDynamicSource());
 
         byType.Should().Throw<ArgumentException>();
         byFactory.Should().Throw<ArgumentException>();
@@ -757,7 +757,7 @@ public class DynamicEntityHostTests
         using var provider = new ServiceCollection()
             .AddSingleton<IEntityModelProvider>(new StaticEntityModelProvider(BindHost.Probe))
             .AddSingleton(BindHost.Options())
-            .AddOxQLDynamicEntities<ProbeDynamicSource>("probe")
+            .AddOxQLDynamicEntities<ProbeDynamicSource>("probe", "ds_")
             .BuildServiceProvider(validateScopes: true);
 
         using var first = provider.CreateScope();
@@ -767,6 +767,193 @@ public class DynamicEntityHostTests
             .And.BeSameAs(first.ServiceProvider.GetRequiredService<IDynamicEntitySource>())
             .And.NotBeSameAs(second.ServiceProvider.GetRequiredService<IDynamicEntitySource>());
         provider.GetRequiredService<DynamicEntityModels>().Namespace.Should().Be("probe");
+        provider.GetRequiredService<DynamicEntityModels>().Prefix.Should().Be("ds_");
+    }
+
+    // ── the prefix ──────────────────────────────────────────────────────────────────────────
+
+    public static TheoryData<string?> NoPrefix => new() { null, "" };
+
+    public static TheoryData<string> BadPrefix => new() { " ", "Ds_", "_ds", "1ds", "ds-", "ds.", "ds_ ", "probe.ds_", "a2345678901234567" };
+
+    [Theory]
+    [MemberData(nameof(NoPrefix))]
+    public void A_host_that_names_no_prefix_for_its_dynamic_entities_does_not_start(string? prefix)
+    {
+        // Where the host registers, by either overload.
+        var byType = () => new ServiceCollection().AddOxQLDynamicEntities<ProbeDynamicSource>("probe", prefix!);
+        var byFactory = () => new ServiceCollection().AddOxQLDynamicEntities("probe", prefix!, _ => new ProbeDynamicSource());
+
+        byType.Should().Throw<ArgumentException>().WithMessage("*need a name prefix, and none is given*'probe.ds_<name>'*").And.ParamName.Should().Be("prefix");
+        byFactory.Should().Throw<ArgumentException>().WithMessage("*need a name prefix, and none is given*");
+
+        // And so the host: the registration is part of its start.
+        using var host = new SampleHost(null, services => services.AddOxQLDynamicEntities("probe", prefix!, _ => new ProbeDynamicSource()));
+
+        var start = () => host.CreateClient();
+
+        start.Should().Throw<ArgumentException>().WithMessage("*need a name prefix*");
+
+        // The models themselves, for a host that builds them by hand.
+        var byHand = () => new DynamicEntityModels(new StaticEntityModelProvider(BindHost.Probe), BindHost.Options(), "probe", prefix!);
+
+        byHand.Should().Throw<ArgumentException>().WithMessage("*need a name prefix*");
+    }
+
+    [Theory]
+    [MemberData(nameof(BadPrefix))]
+    public void A_host_whose_prefix_is_outside_the_grammar_does_not_start(string prefix)
+    {
+        var byType = () => new ServiceCollection().AddOxQLDynamicEntities<ProbeDynamicSource>("probe", prefix);
+        var byFactory = () => new ServiceCollection().AddOxQLDynamicEntities("probe", prefix, _ => new ProbeDynamicSource());
+
+        byType.Should().Throw<ArgumentException>().WithMessage("*cannot be the name prefix*at most 16 characters*").And.ParamName.Should().Be("prefix");
+        byFactory.Should().Throw<ArgumentException>().WithMessage("*cannot be the name prefix*");
+
+        using var host = new SampleHost(null, services => services.AddOxQLDynamicEntities("probe", prefix, _ => new ProbeDynamicSource()));
+
+        var start = () => host.CreateClient();
+
+        start.Should().Throw<ArgumentException>().WithMessage("*cannot be the name prefix*");
+
+        var byHand = () => new DynamicEntityModels(new StaticEntityModelProvider(BindHost.Probe), BindHost.Options(), "probe", prefix);
+
+        byHand.Should().Throw<ArgumentException>().WithMessage("*cannot be the name prefix*");
+    }
+
+    [Fact]
+    public void A_host_with_a_source_of_dynamic_entities_and_no_registration_for_them_does_not_start()
+    {
+        // The source alone, by hand: nothing names a namespace or a prefix, and before this the host started without dynamic entities.
+        using var host = new SampleHost(null, services => services.AddScoped<IDynamicEntitySource>(_ => new ProbeDynamicSource()));
+
+        var start = () => host.CreateClient();
+
+        start.Should().Throw<InvalidOperationException>().WithMessage("*IDynamicEntitySource*AddOxQLDynamicEntities(namespace, prefix*");
+    }
+
+    /// <summary>A host's own model under <c>probe</c> and <c>zeta</c>; the entity <paramref name="named"/> is one of them.</summary>
+    private static OxQL.Model.EntityModel Declaring(string named, string? retired = null)
+    {
+        var note = $$"""
+            { "entity": true,{{(retired is null ? "" : $" \"aliases\": [\"{retired}\"],")}} "properties": [
+                { "name": "id", "kind": "guid", "nullable": false },
+                { "name": "organizationId", "kind": "guid", "nullable": false },
+                { "name": "text", "kind": "string", "nullable": true } ] }
+            """;
+        const string Plain = """
+            { "entity": true, "properties": [
+                { "name": "id", "kind": "guid", "nullable": false },
+                { "name": "organizationId", "kind": "guid", "nullable": false } ] }
+            """;
+
+        return DocumentModelBuilder.Build(
+            $$"""{ "schemaVersion": "1.1", "types": { "{{named}}": {{note}}, "probe.plain": {{Plain}}, "zeta.plain": {{Plain}} } }""",
+            new DocumentModelOptions
+            {
+                Storage = new Dictionary<string, EntityStorage> { [named] = new("notes"), ["probe.plain"] = new("plain"), ["zeta.plain"] = new("zeta_plain") },
+            });
+    }
+
+    [Theory]
+    [InlineData("probe.ds_note", null, "an entity whose name starts with the prefix")]
+    [InlineData("probe.ds_", null, "an entity whose name is the prefix")]
+    [InlineData("probe.ds_note.archive", null, "an id of more segments whose name starts with the prefix")]
+    [InlineData("probe.note", "probe.ds_note_old", "a retired id that starts with the prefix")]
+    public void A_host_that_declares_an_entity_named_with_the_prefix_does_not_start(string named, string? retired, string because)
+    {
+        var declared = retired ?? named;
+        var source = new ProbeDynamicSource().Define(BindHost.Organisation, "v1");
+
+        using var host = new SampleHost(null, services => services.AddOxQLDynamicEntities("probe", "ds_", _ => source)) { Model = Declaring(named, retired) };
+
+        var start = () => host.CreateClient();
+
+        start.Should().Throw<InvalidOperationException>(because)
+            .WithMessage($"*namespace 'probe' with the name prefix 'ds_'*declares '{declared}' in code*rename the host's own, or register another prefix*");
+        source.Keys.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task A_name_with_the_prefix_stops_a_host_only_in_the_namespace_of_its_dynamic_entities_and_only_at_its_start()
+    {
+        var model = Declaring("probe.ds_note");
+
+        // The same model, the dynamic entities under the other namespace: 'probe.ds_note' is no name a dynamic entity of 'zeta' can have.
+        var source = new ProbeDynamicSource().Define(BindHost.Organisation, "v1", KpiTypesUnder("zeta"));
+
+        using (var zeta = new SampleHost(null, services => services.AddOxQLDynamicEntities("zeta", "ds_", _ => source)) { Model = model })
+        {
+            var client = zeta.Client();
+
+            (await client.PostAsync(Query, SampleHost.Json("""{ "entityType": "zeta.ds_kpi_daily", "pipeline": [{ "page": { "limit": 1 } }] }"""))).StatusCode.Should().Be(HttpStatusCode.OK);
+            (await client.PostAsync(Query, SampleHost.Json("""{ "entityType": "probe.ds_note", "pipeline": [{ "page": { "limit": 1 } }] }"""))).StatusCode.Should().Be(HttpStatusCode.OK);
+        }
+
+        // Another prefix under the same namespace: the name is free again.
+        using (var other = new SampleHost(null, services => services.AddOxQLDynamicEntities("probe", "dyn_", _ => new ProbeDynamicSource())) { Model = model })
+            other.Invoking(host => host.CreateClient()).Should().NotThrow();
+
+        // A name that only has the prefix inside it, or a part of it, is the host's to use.
+        using (var near = new SampleHost(null, services => services.AddOxQLDynamicEntities("probe", "ds_", _ => new ProbeDynamicSource())) { Model = Declaring("probe.ads_note", "probe.ds") })
+            near.Invoking(host => host.CreateClient()).Should().NotThrow();
+    }
+
+    [Fact]
+    public async Task An_entry_without_the_prefix_is_left_out_and_logged_and_the_entries_beside_it_answer()
+    {
+        var types = JsonNode.Parse(ProbeDynamicSource.KpiTypes)!.AsObject();
+
+        types["probe.kpi_plain"] = types[ProbeDynamicSource.Kpi]!.DeepClone();
+        types["probe.ds_kpi_weekly"] = types[ProbeDynamicSource.Kpi]!.DeepClone();
+        // An id of the host's own model: before the prefix it was 'taken', now it is no dynamic id at all.
+        types["probe.customer"] = types[ProbeDynamicSource.Kpi]!.DeepClone();
+
+        var source = new ProbeDynamicSource().Define(BindHost.Organisation, "v1", types.ToJsonString());
+        using var host = source.Host();
+        var client = host.Client();
+
+        (await client.PostAsync(Query, SampleHost.Json(Kpis))).StatusCode.Should().Be(HttpStatusCode.OK);
+        (await client.PostAsync(Query, SampleHost.Json("""{ "entityType": "probe.ds_kpi_weekly", "pipeline": [{ "page": { "limit": 1 } }] }"""))).StatusCode.Should().Be(HttpStatusCode.OK);
+
+        var plain = await client.PostAsync(Query, SampleHost.Json("""{ "entityType": "probe.kpi_plain", "pipeline": [] }"""));
+
+        plain.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await Read(plain))["errors"]![0]!["code"]!.GetValue<string>().Should().Be(Codes.UnknownEntity);
+
+        // The host's own entity is the host's own: its collection, not the one the set named for the id.
+        (await client.PostAsync(Query, SampleHost.Json(Customers))).StatusCode.Should().Be(HttpStatusCode.OK);
+        host.Runner.Calls.Where(call => call.Entity.Id == "probe.customer").Should().OnlyContain(call => ReferenceEquals(call.Entity, BindHost.Probe.Entities["probe.customer"]));
+
+        var lines = host.Logs.Entries.Where(entry => entry.Category == typeof(DynamicEntityModels).FullName && entry.Level == LogLevel.Warning).Select(entry => entry.Message).ToList();
+
+        lines.Should().HaveCount(3);
+        lines[0].Should().Contain("2 accepted").And.Contain("2 findings");
+        lines[1].Should().Contain("dynamic-entity-prefix-missing probe.customer").And.Contain("'probe.ds_<name>'");
+        lines[2].Should().Contain("dynamic-entity-prefix-missing probe.kpi_plain");
+    }
+
+    [Fact]
+    public async Task A_name_of_the_prefix_and_sixty_four_characters_is_queried_and_explained_like_any_other()
+    {
+        var id = "probe.ds_" + string.Concat(Enumerable.Repeat("trip_cost_per_km", 4));
+
+        id.Should().HaveLength("probe.ds_".Length + 64);
+
+        var source = new ProbeDynamicSource().Define(BindHost.Organisation, "v1", ProbeDynamicSource.KpiTypes.Replace(ProbeDynamicSource.Kpi, id, StringComparison.Ordinal));
+        using var host = source.Host();
+        var client = host.Client();
+
+        var page = await client.PostAsync(Query, SampleHost.Json($$"""{ "entityType": "{{id}}", "pipeline": [{ "match": { "trips": { "gte": 2 } } }, { "sort": [{ "day": "desc" }] }, { "page": { "limit": 5 } }] }"""));
+
+        page.StatusCode.Should().Be(HttpStatusCode.OK, await page.Content.ReadAsStringAsync());
+        host.Runner.Calls.Should().Contain(call => call.Entity.Id == id && call.Entity.IsDynamic);
+
+        var explained = await Read(await client.PostAsync("/OxQL/explain", SampleHost.Json($$"""{ "query": { "entityType": "{{id}}", "pipeline": [] }, "include": ["types"] }""")));
+
+        explained["valid"]!.GetValue<bool>().Should().BeTrue(explained.ToJsonString());
+        explained["types"]![$"t:{id}"]!["entity"]!.GetValue<string>().Should().Be(id);
+        host.Logs.Entries.Should().NotContain(entry => entry.Category == typeof(DynamicEntityModels).FullName && entry.Level >= LogLevel.Warning);
     }
 
     /// <summary>The Sample host's own source: the file its configuration names, as it ships.</summary>
@@ -782,7 +969,7 @@ public class DynamicEntityHostTests
         client.DefaultRequestHeaders.Add("OrganizationId", BindHost.Organisation.ToString());
 
         var explained = await Read(await client.PostAsync("/OxQL/explain", SampleHost.Json(
-            """{ "entityType": "vehicle.kpi_daily", "pipeline": [{ "match": { "route.from": { "eq": "Kassel" }, "trips": { "gte": 2 } } }, { "sort": [{ "day": "desc" }] }] }""")));
+            """{ "entityType": "vehicle.ds_kpi_daily", "pipeline": [{ "match": { "route.from": { "eq": "Kassel" }, "trips": { "gte": 2 } } }, { "sort": [{ "day": "desc" }] }] }""")));
 
         explained["valid"]!.GetValue<bool>().Should().BeTrue(explained.ToJsonString());
         explained["revision"]!["entities"]!["vehicle"]!.GetValue<string>().Should().StartWith("sha256:");
@@ -802,7 +989,7 @@ public class DynamicEntityModelsTests
     private static readonly Guid Third = Guid.Parse("33333333-3333-4333-8333-333333333333");
 
     private static DynamicEntityModels Models(int cached = 256) =>
-        new(new StaticEntityModelProvider(BindHost.Probe), BindHost.Options(options => options.Dynamic.CachedOrganisations = cached), "probe");
+        new(new StaticEntityModelProvider(BindHost.Probe), BindHost.Options(options => options.Dynamic.CachedOrganisations = cached), "probe", "ds_");
 
     [Fact]
     public async Task An_organisation_without_a_cache_key_has_no_composition_and_its_set_is_not_read()
@@ -899,7 +1086,7 @@ public class DynamicEntityModelsTests
     }
 
     private static DynamicEntityModels Within(int milliseconds) =>
-        new(new StaticEntityModelProvider(BindHost.Probe), BindHost.Options(options => options.Dynamic.ReadTimeoutMs = milliseconds), "probe");
+        new(new StaticEntityModelProvider(BindHost.Probe), BindHost.Options(options => options.Dynamic.ReadTimeoutMs = milliseconds), "probe", "ds_");
 
     [Theory]
     [InlineData(false)]
@@ -1088,6 +1275,7 @@ public class DynamicEntityModelsTests
 
         saved.Findings.Should().BeEmpty();
         saved.Namespace.Should().Be("probe");
+        saved.Prefix.Should().Be("ds_");
         saved.Entities.Should().Equal(ProbeDynamicSource.Kpi);
         source.Keys.Should().Be(0, "nothing is read from a source");
 
@@ -1098,7 +1286,7 @@ public class DynamicEntityModelsTests
         asked.Revision.Should().Be(saved.Revision);
 
         // The limits are the host's own, not the composer's defaults.
-        var narrow = new DynamicEntityModels(new StaticEntityModelProvider(BindHost.Probe), BindHost.Options(options => options.Dynamic.MaxPaths = 3), "probe");
+        var narrow = new DynamicEntityModels(new StaticEntityModelProvider(BindHost.Probe), BindHost.Options(options => options.Dynamic.MaxPaths = 3), "probe", "ds_");
 
         narrow.Compose(set).Findings.Should().ContainSingle().Which.Should().Match<OxQL.Model.BuildFinding>(finding =>
             finding.Code == OxQL.Model.BuildCodes.DynamicLimitExceeded && finding.Detail == "paths");
@@ -1107,7 +1295,7 @@ public class DynamicEntityModelsTests
     [Fact]
     public async Task A_host_whose_own_entities_are_under_another_namespace_is_refused_before_a_set_is_read()
     {
-        var models = new DynamicEntityModels(new StaticEntityModelProvider(BindHost.Probe), BindHost.Options(), "zeta");
+        var models = new DynamicEntityModels(new StaticEntityModelProvider(BindHost.Probe), BindHost.Options(), "zeta", "ds_");
         var source = new ProbeDynamicSource().Define(First, "v1");
         var set = new DynamicEntitySet(JsonSerializer.Deserialize<JsonElement>("{}"), new Dictionary<string, EntityStorage>());
 
@@ -1118,11 +1306,31 @@ public class DynamicEntityModelsTests
     }
 
     [Fact]
+    public async Task A_host_that_declares_an_entity_named_with_the_prefix_is_refused_before_a_set_is_read()
+    {
+        // The probe host declares 'probe.order' and has retired 'probe.orders_old'; 'or' is where both begin.
+        var source = new ProbeDynamicSource().Define(First, "v1");
+        var set = new DynamicEntitySet(JsonSerializer.Deserialize<JsonElement>("{}"), new Dictionary<string, EntityStorage>());
+        var models = new DynamicEntityModels(new StaticEntityModelProvider(BindHost.Probe), BindHost.Options(), "probe", "or");
+
+        models.Invoking(dynamic => dynamic.Verify()).Should().Throw<InvalidOperationException>()
+            .WithMessage("*namespace 'probe' with the name prefix 'or'*'probe.order', 'probe.orders_old'*AddOxQLDynamicEntities*");
+        models.Invoking(dynamic => dynamic.Compose(set)).Should().Throw<InvalidOperationException>();
+        await ((Func<Task>)(() => models.ForAsync(source, First, default).AsTask())).Should().ThrowAsync<InvalidOperationException>();
+        source.Keys.Should().Be(0);
+
+        // The same host under a prefix none of its names has, and under another namespace than the names are in.
+        new DynamicEntityModels(new StaticEntityModelProvider(BindHost.Probe), BindHost.Options(), "probe", "ord_").Invoking(dynamic => dynamic.Verify()).Should().NotThrow();
+        new DynamicEntityModels(new StaticEntityModelProvider(BindHost.Probe), BindHost.Options(), "zeta", "or").Invoking(dynamic => dynamic.Verify())
+            .Should().Throw<InvalidOperationException>().WithMessage("*'zeta'*'probe'*", "that host is refused for its namespace, as before");
+    }
+
+    [Fact]
     public void A_host_without_entities_of_its_own_names_the_namespace_of_its_dynamic_ones_itself()
     {
         var empty = new StaticEntityModelProvider(DocumentModelBuilder.Build("""{ "schemaVersion": "1.1", "types": {} }"""));
 
-        new DynamicEntityModels(empty, BindHost.Options(), "zeta").Invoking(dynamic => dynamic.Verify()).Should().NotThrow();
+        new DynamicEntityModels(empty, BindHost.Options(), "zeta", "ds_").Invoking(dynamic => dynamic.Verify()).Should().NotThrow();
         Models().Invoking(dynamic => dynamic.Verify()).Should().NotThrow();
     }
 
@@ -1149,7 +1357,8 @@ public class DynamicEntityModelsTests
         var models = new DynamicEntityModels(
             new StaticEntityModelProvider(BindHost.Probe),
             BindHost.Options(options => options.Dynamic.MaxPaths = 3),
-            "probe");
+            "probe",
+            "ds_");
         var source = new ProbeDynamicSource().Define(First, "v1");
 
         var composition = (await models.ForAsync(source, First, default))!;
@@ -1157,5 +1366,7 @@ public class DynamicEntityModelsTests
         composition.Entities.Should().BeEmpty();
         composition.Findings.Should().ContainSingle().Which.Code.Should().Be(OxQL.Model.BuildCodes.DynamicLimitExceeded);
         models.Namespace.Should().Be("probe");
+        models.Prefix.Should().Be("ds_");
+        composition.Prefix.Should().Be("ds_", "a composition names the prefix it was composed under, also when nothing was accepted");
     }
 }

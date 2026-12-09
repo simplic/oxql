@@ -10,8 +10,8 @@ namespace OxQL.Sample.Dynamic;
 /// (<c>types</c>) and the collection of each entity (<c>storage</c>). The key <c>*</c> stands for
 /// every organisation the file does not name.
 /// <code>
-/// { "*": { "types": { "vehicle.kpi_daily": { "entity": true, "properties": [ … ] } },
-///          "storage": { "vehicle.kpi_daily": "kpi_daily" } } }
+/// { "*": { "types": { "vehicle.ds_kpi_daily": { "entity": true, "properties": [ … ] } },
+///          "storage": { "vehicle.ds_kpi_daily": "kpi_daily" } } }
 /// </code>
 /// The cache key is the file's time of last change, so the engine reads the file again after an
 /// edit and not before. A real host keeps what its users define in its database and a version
